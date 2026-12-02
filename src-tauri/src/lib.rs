@@ -230,6 +230,39 @@ fn list_accounts() -> Result<Vec<account_store::AccountSummary>, String> {
     Ok(accounts.iter().map(|a| a.summary()).collect())
 }
 
+/// 检查更新。**永远返回成功**：网络问题写进 `error` 字段，
+/// 界面按「提示一句」处理，绝不影响其它功能。
+#[tauri::command]
+async fn check_update() -> Result<hub_core::update::UpdateInfo, String> {
+    on_blocking(|| Ok(hub_core::update::check_lenient(env!("CARGO_PKG_VERSION")))).await
+}
+
+/// 打开本项目的发布页（只允许 GitHub 上的本项目地址）。
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    let link = url.trim();
+    if !link.starts_with("https://github.com/ddGuo/workbuddy-hub")
+        && !link.starts_with("https://api.github.com/repos/ddGuo/workbuddy-hub")
+    {
+        return Err("只允许打开本项目的发布页".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", link])
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败：{e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(link)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败：{e}"))?;
+    }
+    Ok(())
+}
+
 /// 手动指定客户端可执行文件。
 ///
 /// 5.12 起客户端外面套了激活器，自动探测可能只找到外壳；
@@ -1582,6 +1615,20 @@ pub fn run() {
                 });
             }
 
+            // 启动 10 秒后静默查一次更新：只查一次、失败不管。
+            // 有新版就 emit 给界面亮一个小提示，绝不打断任何操作。
+            {
+                use tauri::Emitter;
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                    let info = hub_core::update::check_lenient(env!("CARGO_PKG_VERSION"));
+                    if info.has_update {
+                        let _ = handle.emit("update-available", info);
+                    }
+                });
+            }
+
             // 老用户升级后的兼容动作：只要能读到密钥，就把**所有账号**的
             // 明文令牌快照一份到 hub 副本。以后客户端不再提供密钥时，
             // 签到 / 积分 / 导出还能靠副本继续跑。
@@ -1699,6 +1746,8 @@ pub fn run() {
             import_credentials,
             delete_account,
             set_client_exe,
+            check_update,
+            open_url,
             checkin_run,
             checkin_set_auto,
             profiles_overview,

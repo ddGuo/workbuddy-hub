@@ -43,10 +43,25 @@ pub fn send_raw(
     headers: &[(String, String)],
     body: Option<&str>,
 ) -> Result<(u16, String)> {
+    send_raw_timeout(method, url, headers, body, 20)
+}
+
+/// 同 [`send_raw`]，但可以指定超时。
+///
+/// 检查更新这类「可失败」的请求要短超时：GitHub 在国内时常连不上，
+/// 不能让启动流程陪着等 20 秒。
+pub fn send_raw_timeout(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+    timeout_secs: u64,
+) -> Result<(u16, String)> {
     let mut config = format!(
-        "url = \"{}\"\nrequest = \"{}\"\nsilent\nshow-error\nmax-time = 20\n",
+        "url = \"{}\"\nrequest = \"{}\"\nsilent\nshow-error\nmax-time = {}\n",
         esc(url),
-        esc(method)
+        esc(method),
+        timeout_secs.clamp(1, 60)
     );
     for (k, v) in headers {
         config.push_str(&format!("header = \"{}: {}\"\n", esc(k), esc(v)));
@@ -87,6 +102,50 @@ pub fn send_raw(
         bail!("没有拿到 HTTP 状态码");
     }
     Ok((code, body.to_string()))
+}
+
+/// 跟随重定向后最终落到哪个地址。
+///
+/// GitHub 的 `releases/latest` 会 302 到 `/releases/tag/vX.Y.Z`，
+/// 用这个方法可以在 API 被限流时仍然拿到最新版本号。
+pub fn effective_url(url: &str, timeout_secs: u64) -> Result<String> {
+    let config = format!(
+        "url = \"{}\"\nsilent\nshow-error\nlocation\nhead\nmax-time = {}\nwrite-out = \"\\n%{{url_effective}}\"\n",
+        esc(url),
+        timeout_secs.clamp(1, 60)
+    );
+    let mut child = crate::proc::hidden("curl")
+        .args(["-K", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("启动 curl 失败")?;
+    child
+        .stdin
+        .as_mut()
+        .context("curl stdin 不可用")?
+        .write_all(config.as_bytes())
+        .context("写入 curl 配置失败")?;
+    let out = child.wait_with_output().context("等待 curl 失败")?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() {
+        bail!(
+            "请求失败：{}",
+            first_line(&String::from_utf8_lossy(&out.stderr))
+        );
+    }
+    let url = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .last()
+        .unwrap_or("")
+        .to_string();
+    if url.is_empty() {
+        bail!("没有拿到重定向地址");
+    }
+    Ok(url)
 }
 
 /// 账号接口的标准请求头。`X-Device-Token` 是客户端 Turing SDK 的反爬头，

@@ -7,6 +7,7 @@ import type {
   CheckinRecord,
   CheckinStore,
   LimitSignal,
+  UpdateInfo,
   Ownership,
   Probe,
   ProfileStore,
@@ -143,6 +144,30 @@ export async function unifyRollback(): Promise<number> {
 export async function unifyStatus(): Promise<Ownership> {
   if (!isTauri) return { version: 1, unified_to: null, sessions: {}, updated_at: 0 };
   return invoke<Ownership>('unify_status');
+}
+
+export async function checkUpdate(): Promise<UpdateInfo> {
+  if (!isTauri) {
+    return {
+      current: '0.1.25',
+      latest: 'v0.1.26',
+      has_update: true,
+      url: 'https://github.com/ddGuo/workbuddy-hub/releases/',
+      published_at: '2026-12-02T09:00:00Z',
+      notes:
+        '## 这是一个预览用的更新说明\n\n- 检查更新按钮\n- 启动时静默检查\n- 网络失败不影响使用',
+      error: '',
+    };
+  }
+  return invoke<UpdateInfo>('check_update');
+}
+
+export async function openUrl(url: string): Promise<void> {
+  if (!isTauri) {
+    window.open(url, '_blank', 'noopener');
+    return;
+  }
+  return invoke<void>('open_url', { url });
 }
 
 export async function setClientExe(path: string): Promise<string> {

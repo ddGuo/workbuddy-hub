@@ -34,6 +34,7 @@ fn main() -> Result<()> {
         "quit-client" => cmd_quit_client(&args[1..]),
         "secret" => cmd_secret(&args[1..]),
         "set-client-exe" => cmd_set_client_exe(&args[1..]),
+        "update" => cmd_update(),
         "accounts" => cmd_accounts(),
         "tasks" => cmd_tasks(&args[1..]),
         "verify" => cmd_verify(),
@@ -66,6 +67,7 @@ fn print_help() {
     println!("  probe      探测客户端位置、凭据文件、数据目录");
     println!("  secret     逐个候选试探 at-rest 密钥（可加 --exe <path> 指定客户端），不打印密钥");
     println!("  set-client-exe 手动指定客户端主程序：hub set-client-exe <路径>");
+    println!("  update     检查 GitHub 上是否有新版本（失败不影响其它功能）");
     println!("  accounts   列出账号库（含任务数、凭据到期）");
     println!("  tasks      列出所有账号的任务（可加 --uid <前缀> 过滤）");
     println!("  verify     用 at-rest 密钥逐个解密账号凭据，验证可用性");
@@ -152,6 +154,29 @@ fn cmd_probe() -> Result<()> {
         // 客户端不认 ELECTRON_RUN_AS_NODE
         for line in client_compat::probe_report().lines() {
             println!("  {line}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_update() -> Result<()> {
+    let current = env!("CARGO_PKG_VERSION");
+    println!("当前版本：{current}");
+    match hub_core::update::check(current) {
+        Ok(info) => {
+            if info.has_update {
+                println!("发现新版本：{}", info.latest);
+            } else {
+                println!("已是最新版本：{}", info.latest);
+            }
+            if !info.published_at.is_empty() {
+                println!("发布时间：{}", info.published_at);
+            }
+            println!("发布页  ：{}", info.url);
+        }
+        Err(e) => {
+            println!("检查失败：{e}");
+            println!("（网络问题不影响软件其它功能）");
         }
     }
     Ok(())

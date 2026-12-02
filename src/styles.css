@@ -1802,6 +1802,46 @@ input {
   gap: 6px;
 }
 
+/* 检查更新：有新版本时按钮带一个小圆点 */
+.update-btn {
+  position: relative;
+}
+
+.update-btn.accent {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.update-dot {
+  position: absolute;
+  top: 4px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.update-modal {
+  max-width: 520px;
+}
+
+.update-notes {
+  max-height: 260px;
+  overflow: auto;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .row-actions {
   display: flex;
   align-items: center;

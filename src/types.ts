@@ -194,3 +194,14 @@ export interface CreditStore {
   version: number;
   credits: Record<string, CreditSummary>;
 }
+
+export interface UpdateInfo {
+  current: string;
+  latest: string;
+  has_update: boolean;
+  url: string;
+  published_at: string;
+  notes: string;
+  /** 检查失败的原因；有值时 latest 为空、has_update 为 false */
+  error: string;
+}

@@ -18,6 +18,8 @@ import {
   deleteAccount,
   importCredentials,
   syncAccounts,
+  checkUpdate,
+  openUrl,
   describeError,
   isTauri,
   listAccounts,
@@ -47,6 +49,7 @@ import type {
   CreditStore,
   LimitAlert,
   Probe,
+  UpdateInfo,
   ProfileStore,
   SwitchPlan,
   TaskRow,
@@ -233,6 +236,27 @@ export default function App() {
   );
   const [maximized, setMaximized] = useState(false);
   const [checkinBusy, setCheckinBusy] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(() => {
+    // 浏览器预览用：?update=1 直接展示更新弹窗
+    if (isTauri) return null;
+    if (new URLSearchParams(window.location.search).get('update') !== '1') return null;
+    return {
+      current: '0.1.25',
+      latest: 'v0.1.26',
+      has_update: true,
+      url: 'https://github.com/ddGuo/workbuddy-hub/releases/',
+      published_at: '2026-12-02T09:00:00Z',
+      notes:
+        '## 预览用更新说明\n\n- 顶部新增「检查更新」\n- 启动 10 秒后静默检查一次\n- 网络不通只提示一句，不影响任何功能',
+      error: '',
+    };
+  });
+  const [updateOpen, setUpdateOpen] = useState(
+    () =>
+      !isTauri &&
+      new URLSearchParams(window.location.search).get('update') === '1',
+  );
+  const [updateBusy, setUpdateBusy] = useState(false);
   const [checkinStep, setCheckinStep] = useState('');
   const progressRef = useRef<(() => void) | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -271,6 +295,11 @@ export default function App() {
     const un5 = listen<CheckinStore>('checkin-updated', (e) => setCheckin(e.payload));
     const un6 = listen<CreditStore>('credits-updated', (e) => setCredits(e.payload));
     // 后台每 5 秒扫一次会话，发现新限流立刻提醒
+    const un8 = listen<UpdateInfo>('update-available', (e) => {
+      // 启动时的静默检查：只亮标记 + 一条轻提示，不打开任何弹窗
+      setUpdateInfo(e.payload);
+      setToast({ kind: 'ok', text: `发现新版本 ${e.payload.latest}` });
+    });
     const un7 = listen<LimitAlert>('limit-detected', (e) => {
       setLimits((prev) => {
         const rest = prev.filter(
@@ -295,6 +324,7 @@ export default function App() {
       void un5.then((f) => f());
       void un6.then((f) => f());
       void un7.then((f) => f());
+      void un8.then((f) => f());
     };
     return () => {
       progressRef.current?.();
@@ -732,6 +762,37 @@ export default function App() {
     }
   }
 
+  async function doCheckUpdate() {
+    if (updateBusy) return;
+    // 已经知道有新版本时，直接打开详情
+    if (updateInfo?.has_update && !updateInfo.error) {
+      setUpdateOpen(true);
+      return;
+    }
+    setUpdateBusy(true);
+    try {
+      const info = await checkUpdate();
+      setUpdateInfo(info);
+      if (info.error) {
+        setToast({
+          kind: 'err',
+          text: `检查更新失败：${info.error}（不影响使用）`,
+        });
+      } else if (info.has_update) {
+        setUpdateOpen(true);
+      } else {
+        setToast({ kind: 'ok', text: `已是最新版本 ${info.current}` });
+      }
+    } catch (e) {
+      setToast({
+        kind: 'err',
+        text: `检查更新失败：${describeError(e).text}（不影响使用）`,
+      });
+    } finally {
+      setUpdateBusy(false);
+    }
+  }
+
   async function pickClientExe() {
     try {
       const picked = await openDialog({
@@ -962,6 +1023,20 @@ export default function App() {
 
           <button className="btn primary" onClick={() => void handleOpenClient()}>
             打开客户端
+          </button>
+
+          <button
+            className={`btn update-btn ${updateInfo?.has_update ? 'accent' : ''}`}
+            onClick={() => void doCheckUpdate()}
+            disabled={updateBusy}
+            title={
+              updateInfo?.has_update
+                ? `发现新版本 ${updateInfo.latest}，点击查看`
+                : '检查 GitHub 上的最新版本'
+            }
+          >
+            {updateBusy ? '检查中…' : updateInfo?.has_update ? '有新版本' : '检查更新'}
+            {updateInfo?.has_update && <i className="update-dot" />}
           </button>
 
           <div className="theme-switch" title="主题">
@@ -1604,6 +1679,45 @@ export default function App() {
                   切换到 {quickSwitching}，客户端会关闭并重新打开，约 10 秒。
                 </p>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {updateOpen && updateInfo && (
+        <div className="modal-backdrop" onClick={() => setUpdateOpen(false)}>
+          <div className="modal update-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <h2>发现新版本 {updateInfo.latest}</h2>
+              <p>
+                当前 {updateInfo.current}
+                {updateInfo.published_at
+                  ? ` · 发布于 ${updateInfo.published_at.slice(0, 10)}`
+                  : ''}
+              </p>
+            </div>
+            <div className="modal-body">
+              {updateInfo.notes ? (
+                <pre className="update-notes">{updateInfo.notes}</pre>
+              ) : (
+                <p className="cred-hint">
+                  这个版本没有填写更新说明，可以直接去发布页查看。
+                </p>
+              )}
+            </div>
+            <div className="modal-foot">
+              <button className="btn sm" onClick={() => setUpdateOpen(false)}>
+                稍后
+              </button>
+              <button
+                className="btn primary sm"
+                onClick={() => {
+                  void openUrl(updateInfo.url);
+                  setUpdateOpen(false);
+                }}
+              >
+                打开发布页
+              </button>
             </div>
           </div>
         </div>

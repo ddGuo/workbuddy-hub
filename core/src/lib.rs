@@ -25,6 +25,7 @@ pub mod task_index;
 pub mod task_unify;
 pub mod transcript;
 pub mod vault;
+pub mod update;
 
 /// 时间戳归一化：大于 1e11 的视为毫秒。
 ///
