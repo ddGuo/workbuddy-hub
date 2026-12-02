@@ -609,8 +609,12 @@ export default function App() {
     );
   }, [accounts, activeLimit, current, limitsByUid]);
 
-  // 客户端 5.12 起可能拿不到 at-rest 密钥：签到/积分/导出不可用，切号仍可用
+  // 客户端 5.12 起可能拿不到 at-rest 密钥。此时只要 hub 有令牌副本，
+  // 签到/积分/导出仍可用；切号本来就与密钥无关。
   const keyMissing = !!info && !info.at_rest_key_id;
+  const vaultCount = info?.vault_tokens ?? 0;
+  // 既没密钥、也没有任何副本：这些功能才真的不可用
+  const tokenless = keyMissing && vaultCount === 0;
 
   const nowSec = Math.floor(Date.now() / 1000);
   const isExpired = (a: AccountSummary) => a.refresh_expires_at <= nowSec;
@@ -784,7 +788,9 @@ export default function App() {
         const r = await importCredentials(credModal.path, pwd);
         setToast({
           kind: 'ok',
-          text: `导入 ${r.imported} 个账号${r.skipped ? `，跳过 ${r.skipped} 个（本机已有更新的令牌）` : ''}`,
+          text: r.vault_only
+            ? `已导入 ${r.imported} 个账号的令牌副本（无客户端密钥：签到/积分可用，切号存档未变）`
+            : `导入 ${r.imported} 个账号${r.skipped ? `，跳过 ${r.skipped} 个（本机已有更新的令牌）` : ''}`,
         });
         await load();
       }
@@ -1049,10 +1055,10 @@ export default function App() {
               <button
                 className="rail-act"
                 onClick={() => void startExport()}
-                disabled={keyMissing}
+                disabled={tokenless}
                 title={
-                  keyMissing
-                    ? '客户端未提供密钥，无法解密账号令牌，导出不可用'
+                  tokenless
+                    ? '客户端未提供密钥，且没有令牌副本，导出不可用'
                     : '导出凭据（密码加密，可拷到别的电脑导入）'
                 }
               >
@@ -1061,10 +1067,9 @@ export default function App() {
               <button
                 className="rail-act"
                 onClick={() => void startImport()}
-                disabled={keyMissing}
                 title={
                   keyMissing
-                    ? '客户端未提供密钥，无法用本机密钥重新封装，导入不可用'
+                    ? '没有客户端密钥：只能导入令牌副本（签到/积分可用，不会生成切号存档）'
                     : '从导出的文件导入凭据'
                 }
               >
@@ -1243,8 +1248,8 @@ export default function App() {
                 <i style={{ width: `${checkinPct}%` }} />
               </div>
               <p className="checkin-note">
-                {keyMissing
-                  ? '客户端未提供密钥，签到与积分已停用'
+                {tokenless
+                  ? '客户端未提供密钥，且没有令牌副本：签到与积分已停用'
                   : checkinBusy
                     ? checkinStep || '正在签到…'
                     : checkin?.last_summary || '还没有签到记录'}
@@ -1253,8 +1258,12 @@ export default function App() {
                 <button
                   className="btn sm primary"
                   onClick={() => void doCheckin()}
-                  disabled={checkinBusy || accounts.length === 0 || keyMissing}
-                  title={keyMissing ? '客户端未提供密钥，签到不可用' : undefined}
+                  disabled={checkinBusy || accounts.length === 0 || tokenless}
+                  title={
+                    tokenless
+                      ? '客户端未提供密钥，且没有令牌副本，签到不可用'
+                      : undefined
+                  }
                 >
                   {checkinBusy ? '签到中…' : '立即签到'}
                 </button>
@@ -1262,10 +1271,10 @@ export default function App() {
                   className={`toggle ${checkin?.auto ? 'on' : ''}`}
                   onClick={() => void toggleAutoCheckin(!checkin?.auto)}
                   aria-pressed={!!checkin?.auto}
-                  disabled={keyMissing}
+                  disabled={tokenless}
                   title={
-                    keyMissing
-                      ? '客户端未提供密钥，自动签到不可用'
+                    tokenless
+                      ? '客户端未提供密钥，且没有令牌副本，自动签到不可用'
                       : checkin?.auto
                         ? '自动签到已开启'
                         : '自动签到已关闭'
@@ -1320,10 +1329,20 @@ export default function App() {
                     {info.at_rest_key_id ?? '不可用'}
                   </code>
                 </div>
-                {!info.at_rest_key_id && (
+                {keyMissing && (
                   <p className="probe-note">
-                    客户端未提供密钥（5.12 起常见）：签到、积分、导出已停用；
-                    <b>切号不受影响</b>，令牌按原样搬运。
+                    {vaultCount > 0 ? (
+                      <>
+                        客户端未提供密钥，改用 hub 令牌副本（{vaultCount} 个账号）：
+                        签到、积分、导出仍可用；新登录的账号要等能读密钥时才会纳入。
+                        <b>切号不受影响</b>。
+                      </>
+                    ) : (
+                      <>
+                        客户端未提供密钥（5.12 起常见）：签到、积分、导出已停用；
+                        <b>切号不受影响</b>，令牌按原样搬运。
+                      </>
+                    )}
                   </p>
                 )}
                 <div className="probe-row">

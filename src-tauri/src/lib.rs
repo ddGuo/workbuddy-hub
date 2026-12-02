@@ -29,6 +29,8 @@ pub struct ProbeOut {
     db_ok: bool,
     accounts_dir: String,
     at_rest_key_id: Option<String>,
+    /// hub 自己保存的明文令牌副本数量（无密钥时签到/积分靠它）
+    vault_tokens: usize,
 }
 
 
@@ -142,6 +144,34 @@ fn db_path() -> Result<std::path::PathBuf, String> {
     Ok(root.join("workbuddy.db"))
 }
 
+/// 新登录的账号在「能读到密钥」时顺手存一份明文副本。
+///
+/// 这样以后客户端升级到 5.12（不再提供密钥），签到/积分/导出还能靠副本继续跑。
+/// 读不到密钥就静默跳过，不影响登录本身。
+fn seed_vault(uid: &str) {
+    let Some(exe) = client_compat::find_exe() else {
+        return;
+    };
+    if !client_compat::can_probe_secret(&exe) {
+        return;
+    }
+    let Some(key) = client_compat::at_rest_secret(&exe)
+        .ok()
+        .map(|s| AtRestKey::from_secret(&s))
+    else {
+        return;
+    };
+    let Ok(dir) = client_compat::accounts_dir() else {
+        return;
+    };
+    let Ok(list) = account_store::load(&dir) else {
+        return;
+    };
+    if let Some(a) = list.iter().find(|a| a.uid == uid) {
+        let _ = a.tokens(Some(&key));
+    }
+}
+
 /// 同步账号库：把客户端当前登录的账号存一份，并把旧版 DSH 里没有的存档导进来。
 #[tauri::command]
 fn sync_accounts() -> Result<SyncAccountsOut, String> {
@@ -183,6 +213,7 @@ fn probe_blocking() -> Result<ProbeOut, String> {
         db_ok: db_path().map(|p| p.is_file()).unwrap_or(false),
         accounts_dir: accounts_dir.display().to_string(),
         at_rest_key_id,
+        vault_tokens: hub_core::vault::count(),
     })
 }
 
@@ -464,13 +495,14 @@ fn run_checkins(
 
         let exe = client_compat::find_exe().ok_or("找不到 WorkBuddy.exe，无法取账号密钥")?;
         // 手动点「立即签到」时不给失败冷却挡路
-        let secret = (if force {
+        // 5.12 之后可能拿不到密钥：此时退回 hub 自己的令牌副本
+        let key = (if force {
             client_compat::at_rest_secret_force(&exe)
         } else {
             client_compat::at_rest_secret(&exe)
         })
-        .map_err(|e| e.to_string())?;
-        let key = AtRestKey::from_secret(&secret);
+        .ok()
+        .map(|secret| AtRestKey::from_secret(&secret));
         let dir = client_compat::accounts_dir().map_err(|e| e.to_string())?;
         let accounts = account_store::load(&dir).map_err(|e| e.to_string())?;
 
@@ -504,7 +536,7 @@ fn run_checkins(
             if let Some(app) = app {
                 let _ = app.emit("checkin-progress", format!("正在签到 {}", &a.uid[..8.min(a.uid.len())]));
             }
-            let token = match a.access_token(&key) {
+            let token = match a.access_token_any(key.as_ref()) {
                 Ok(t) => t,
                 Err(e) => {
                     failed += 1;
@@ -517,7 +549,7 @@ fn run_checkins(
                             credit: 0,
                             streak_days: 0,
                             total_credits: -1,
-                            message: format!("解密凭据失败：{e}"),
+                            message: format!("读取令牌失败：{e}"),
                             updated_at: hub_core::now_secs(),
                         },
                     );
@@ -568,6 +600,8 @@ fn credits_store_path() -> Result<std::path::PathBuf, String> {
 pub struct ImportOut {
     imported: usize,
     skipped: usize,
+    /// 没有客户端密钥，只写进了 hub 的令牌副本（签到/积分可用，切号存档没变）
+    vault_only: bool,
 }
 
 /// 把账号库里所有可用账号导出成一个密码加密的文件。
@@ -577,10 +611,10 @@ async fn export_credentials(path: String, password: String) -> Result<usize, Str
 }
 
 fn export_credentials_blocking(path: &str, password: &str) -> Result<usize, String> {
-    let exe = client_compat::find_exe().ok_or("找不到 WorkBuddy.exe，无法取账号密钥")?;
-    // 用户点的导出，绕过取密钥的失败冷却
-    let secret = client_compat::at_rest_secret_force(&exe).map_err(|e| e.to_string())?;
-    let key = AtRestKey::from_secret(&secret);
+    // 导出只要有明文令牌就行：先看 hub 副本，再退回客户端密钥
+    let key = client_compat::find_exe()
+        .and_then(|exe| client_compat::at_rest_secret_force(&exe).ok())
+        .map(|secret| AtRestKey::from_secret(&secret));
     let dir = client_compat::accounts_dir().map_err(|e| e.to_string())?;
     let accounts = account_store::load(&dir).map_err(|e| e.to_string())?;
     let now = hub_core::now_secs();
@@ -590,7 +624,7 @@ fn export_credentials_blocking(path: &str, password: &str) -> Result<usize, Stri
         if a.refresh_expires_at <= now {
             continue;
         }
-        let (Ok(access), Ok(refresh)) = (a.access_token(&key), a.refresh_token(&key)) else {
+        let Ok((access, refresh)) = a.tokens(key.as_ref()) else {
             continue;
         };
         payload.accounts.push(portable::ExportedAccount {
@@ -631,16 +665,19 @@ fn import_credentials_blocking(
     let text = std::fs::read_to_string(path).map_err(|e| format!("读取文件失败：{e}"))?;
     let payload = portable::open(&text, password).map_err(|e| e.to_string())?;
 
-    let exe = client_compat::find_exe().ok_or("找不到 WorkBuddy.exe，无法取账号密钥")?;
-    // 用户点的导入，绕过取密钥的失败冷却
-    let secret = client_compat::at_rest_secret_force(&exe).map_err(|e| e.to_string())?;
-    let key = AtRestKey::from_secret(&secret);
+    // 导入有两种模式：
+    // - 有密钥：重新封装成客户端信封写进账号库（能切号）
+    // - 没密钥（5.12）：只写 hub 的令牌副本（签到/积分/导出可用，不能切到该账号）
+    let key = client_compat::find_exe()
+        .and_then(|exe| client_compat::at_rest_secret_force(&exe).ok())
+        .map(|secret| AtRestKey::from_secret(&secret));
     let dir = client_compat::accounts_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建账号库目录失败：{e}"))?;
     let existing = account_store::load(&dir).map_err(|e| e.to_string())?;
 
     let mut imported = 0usize;
     let mut skipped = 0usize;
+    let mut vault_only = false;
     for acc in payload.accounts {
         let uid = acc.uid.trim();
         if uid.is_empty() || acc.access_token.trim().is_empty() || acc.refresh_token.trim().is_empty()
@@ -648,6 +685,23 @@ fn import_credentials_blocking(
             skipped += 1;
             continue;
         }
+        let Some(key) = key.as_ref() else {
+            // 没有密钥：只更新令牌副本
+            hub_core::vault::put(hub_core::vault::VaultToken {
+                uid: uid.to_string(),
+                domain: acc.domain.clone(),
+                expires_at: acc.expires_at,
+                refresh_expires_at: acc.refresh_expires_at,
+                access_token: acc.access_token.clone(),
+                refresh_token: acc.refresh_token.clone(),
+                saved_at: hub_core::now_secs(),
+            })
+            .map_err(|e| format!("写入令牌副本失败：{e}"))?;
+            vault_only = true;
+            imported += 1;
+            continue;
+        };
+
         // 本机已有更新的令牌就不要覆盖
         if let Some(old) = existing.iter().find(|a| a.uid == uid) {
             if old.refresh_expires_at >= acc.refresh_expires_at {
@@ -655,6 +709,17 @@ fn import_credentials_blocking(
                 continue;
             }
         }
+
+        // 有密钥时顺带写一份副本，之后客户端升级也能继续用
+        let _ = hub_core::vault::put(hub_core::vault::VaultToken {
+            uid: uid.to_string(),
+            domain: acc.domain.clone(),
+            expires_at: acc.expires_at,
+            refresh_expires_at: acc.refresh_expires_at,
+            access_token: acc.access_token.clone(),
+            refresh_token: acc.refresh_token.clone(),
+            saved_at: hub_core::now_secs(),
+        });
 
         let access_env = hub_core::auth_crypto::encrypt_field(&acc.access_token, &key, None)
             .map_err(|e| format!("封装令牌失败：{e}"))?;
@@ -682,6 +747,7 @@ fn import_credentials_blocking(
     Ok(ImportOut {
         imported,
         skipped,
+        vault_only,
     })
 }
 
@@ -692,10 +758,9 @@ async fn probe_model(uid: String, model: String) -> Result<model_probe::ProbeRes
 }
 
 fn probe_model_blocking(uid: &str, model: &str) -> Result<model_probe::ProbeResult, String> {
-    let exe = client_compat::find_exe().ok_or("找不到 WorkBuddy.exe，无法取账号密钥")?;
-    // 点「验证」是手动动作，绕过失败冷却
-    let secret = client_compat::at_rest_secret_force(&exe).map_err(|e| e.to_string())?;
-    let key = AtRestKey::from_secret(&secret);
+    let key = client_compat::find_exe()
+        .and_then(|exe| client_compat::at_rest_secret_force(&exe).ok())
+        .map(|secret| AtRestKey::from_secret(&secret));
     let dir = client_compat::accounts_dir().map_err(|e| e.to_string())?;
     let accounts = account_store::load(&dir).map_err(|e| e.to_string())?;
     let account = accounts
@@ -705,7 +770,9 @@ fn probe_model_blocking(uid: &str, model: &str) -> Result<model_probe::ProbeResu
     if account.refresh_expires_at <= hub_core::now_secs() {
         return Err(expired(&account.uid));
     }
-    let token = account.access_token(&key).map_err(|e| e.to_string())?;
+    let token = account
+        .access_token_any(key.as_ref())
+        .map_err(|e| e.to_string())?;
     let creds = checkin::Credentials {
         token: &token,
         uid: &account.uid,
@@ -738,9 +805,9 @@ fn credits_refresh_blocking(
     let path = credits_store_path()?;
     let mut store = credit::CreditStore::load(&path);
 
-    let exe = client_compat::find_exe().ok_or("找不到 WorkBuddy.exe，无法取账号密钥")?;
-    let secret = client_compat::at_rest_secret(&exe).map_err(|e| e.to_string())?;
-    let key = AtRestKey::from_secret(&secret);
+    let key = client_compat::find_exe()
+        .and_then(|exe| client_compat::at_rest_secret(&exe).ok())
+        .map(|secret| AtRestKey::from_secret(&secret));
     let dir = client_compat::accounts_dir().map_err(|e| e.to_string())?;
     let accounts = account_store::load(&dir).map_err(|e| e.to_string())?;
     let now = hub_core::now_secs();
@@ -754,7 +821,7 @@ fn credits_refresh_blocking(
         if a.refresh_expires_at <= now {
             continue;
         }
-        let Ok(token) = a.access_token(&key) else {
+        let Ok(token) = a.access_token_any(key.as_ref()) else {
             continue;
         };
         let creds = checkin::Credentials {
@@ -842,9 +909,9 @@ fn profiles_refresh_blocking(force: Option<bool>) -> Result<profile::ProfileStor
     let now = hub_core::now_secs();
     let force = force.unwrap_or(false);
 
-    let exe = client_compat::find_exe().ok_or("找不到 WorkBuddy.exe")?;
-    let secret = client_compat::at_rest_secret(&exe).map_err(|e| e.to_string())?;
-    let key = AtRestKey::from_secret(&secret);
+    let key = client_compat::find_exe()
+        .and_then(|exe| client_compat::at_rest_secret(&exe).ok())
+        .map(|secret| AtRestKey::from_secret(&secret));
     let dir = client_compat::accounts_dir().map_err(|e| e.to_string())?;
     let accounts = account_store::load(&dir).map_err(|e| e.to_string())?;
 
@@ -860,7 +927,7 @@ fn profiles_refresh_blocking(force: Option<bool>) -> Result<profile::ProfileStor
         if a.refresh_expires_at <= now {
             continue;
         }
-        let Ok(token) = a.access_token(&key) else {
+        let Ok(token) = a.access_token_any(key.as_ref()) else {
             continue;
         };
         if let Ok(p) = profile::fetch(&a.domain, &token, &a.uid) {
@@ -1023,14 +1090,17 @@ fn switch_apply_blocking(app: &tauri::AppHandle, target: &str) -> Result<String,
         .map(|secret| AtRestKey::from_secret(&secret));
     if key.is_none() {
         let _ = app.emit("switch-progress", "未取得客户端密钥，按原样搬运令牌");
+    } else {
+        // 能解密时顺手更新副本，供以后无密钥时使用
+        let _ = account.tokens(key.as_ref());
     }
 
-    if let Some(key) = key.as_ref() {
+    if key.is_some() || hub_core::vault::get(&account.uid).is_some() {
         // 切之前先问服务端这个令牌还认不认。失效的账号写进去，客户端启动后
         // 只会把用户踢回登录页；不如在这里拦下来，并告诉用户去登录一次。
         let _ = app.emit("switch-progress", "正在校验账号登录态…");
         let token = account
-            .access_token(key)
+            .access_token_any(key.as_ref())
             .map_err(|e| format!("读取账号令牌失败：{e}"))?;
         let probe = checkin::Credentials {
             token: &token,
@@ -1500,6 +1570,7 @@ pub fn run() {
                                     if let Ok(Some(uid)) = account_store::save_current(&auth, &dir)
                                     {
                                         clear_checkin_error(&uid);
+                                        seed_vault(&uid);
                                         let _ = handle.emit("accounts-updated", uid);
                                     }
                                 }

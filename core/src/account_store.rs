@@ -76,6 +76,40 @@ impl Account {
     pub fn refresh_token(&self, key: &AtRestKey) -> Result<String> {
         read_token(self.auth_value("refreshToken")?, key)
     }
+
+    /// 取这对令牌，**优先用 hub 自己的副本**。
+    ///
+    /// 客户端 5.12 之后拿不到密钥，存档解不开；但只要以前在能解密的时候
+    /// 用过一次（签到 / 积分 / 导出），这里就有副本，功能可以继续跑。
+    /// 第一次解密成功时顺手把副本补上，为以后客户端升级留后路。
+    pub fn tokens(&self, key: Option<&AtRestKey>) -> Result<(String, String)> {
+        if let Some(t) = crate::vault::get(&self.uid) {
+            return Ok((t.access_token, t.refresh_token));
+        }
+        let Some(key) = key else {
+            bail!(
+                "账号 {} 没有令牌副本，客户端也没提供密钥：请先在能读密钥的环境用一次签到/积分，或重新登录该账号",
+                &self.uid[..self.uid.len().min(8)]
+            );
+        };
+        let access = self.access_token(key)?;
+        let refresh = self.refresh_token(key)?;
+        let _ = crate::vault::put(crate::vault::VaultToken {
+            uid: self.uid.clone(),
+            domain: self.domain.clone(),
+            expires_at: self.expires_at,
+            refresh_expires_at: self.refresh_expires_at,
+            access_token: access.clone(),
+            refresh_token: refresh.clone(),
+            saved_at: crate::now_secs(),
+        });
+        Ok((access, refresh))
+    }
+
+    /// 只要 access token 的便捷版本。
+    pub fn access_token_any(&self, key: Option<&AtRestKey>) -> Result<String> {
+        self.tokens(key).map(|(a, _)| a)
+    }
 }
 
 /// 把客户端当前登录的账号写进 hub 自己的账号库。

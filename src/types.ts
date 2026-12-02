@@ -27,6 +27,8 @@ export interface Probe {
   db_ok: boolean;
   accounts_dir: string;
   at_rest_key_id: string | null;
+  /** hub 自己的明文令牌副本数量 */
+  vault_tokens: number;
 }
 
 export interface SwitchPlan {

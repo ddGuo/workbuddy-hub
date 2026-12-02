@@ -69,6 +69,7 @@ export async function probe(): Promise<Probe> {
       db_ok: true,
       accounts_dir: 'C:\\Users\\Administrator\\.dsh\\workbuddy-accounts',
       at_rest_key_id: '9127dea1b44020a7',
+    vault_tokens: 6,
     };
   }
   return invoke<Probe>('probe');
@@ -162,9 +163,12 @@ export async function exportCredentials(path: string, password: string): Promise
 export async function importCredentials(
   path: string,
   password: string,
-): Promise<{ imported: number; skipped: number }> {
+): Promise<{ imported: number; skipped: number; vault_only: boolean }> {
   if (!isTauri) throw new Error('浏览器预览不支持导入凭据');
-  return invoke<{ imported: number; skipped: number }>('import_credentials', { path, password });
+  return invoke<{ imported: number; skipped: number; vault_only: boolean }>(
+    'import_credentials',
+    { path, password },
+  );
 }
 
 export async function probeModel(uid: string, model: string): Promise<ProbeResult> {
