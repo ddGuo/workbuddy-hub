@@ -105,6 +105,21 @@ pub fn apply(
     let current: Value = serde_json::from_str(&text).context("凭据文件不是合法 JSON")?;
     steps.push("读取当前凭据文件".into());
 
+    // 兼容性检查：目标存档的信封是不是「当前这台客户端」这套密钥封的。
+    // 换机器，或客户端轮换过密钥时，写进去客户端也解不开，只会被踢回登录页。
+    // 当前凭据文件里的信封 keyId 就是客户端此刻在用的密钥标识。
+    if let (Some(cur), Some(target_key)) = (
+        crate::auth_crypto::field_key_id(&current["auth"]["accessToken"]),
+        target.key_id(),
+    ) {
+        if cur != target_key {
+            bail!(
+                "账号 {} 的令牌是用另一套密钥封装的（换过机器，或客户端轮换过密钥），                 客户端解不开；请先在客户端重新登录一次该账号再切换",
+                &target.uid[..target.uid.len().min(8)]
+            );
+        }
+    }
+
     // 2~3. 拿到要写入的令牌字段
     //
     // 有密钥：解开存档里的令牌，再用本机密钥重新封装（跨机器存档也能用）。
@@ -438,6 +453,50 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("明文"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refuses_envelope_from_another_key() {
+        let root = std::env::temp_dir().join(format!("hub-switch-key-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let auth = root.join("workbuddy-desktop.info");
+
+        let key_a = AtRestKey::from_secret("machine-a");
+        let key_b = AtRestKey::from_secret("machine-b");
+        let env_a = crate::auth_crypto::encrypt_field("tok", &key_a, None).unwrap();
+        let env_b = crate::auth_crypto::encrypt_field("tok", &key_b, None).unwrap();
+
+        fs::write(
+            &auth,
+            json!({
+                "auth": { "accessToken": { "$wbEncrypted": 1, "envelope": env_a } },
+                "account": { "uid": "old" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let target = crate::account_store::Account {
+            uid: "new".into(),
+            file: "f.json".into(),
+            path: std::path::PathBuf::new(),
+            domain: String::new(),
+            expires_at: 1,
+            refresh_expires_at: 2,
+            doc: json!({
+                "auth": {
+                    "accessToken": { "$wbEncrypted": 1, "envelope": env_b },
+                    "refreshToken": { "$wbEncrypted": 1, "envelope": env_b }
+                }
+            }),
+        };
+
+        let err = apply(&target, None, &auth, &root.join("bak"), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("另一套密钥"), "{err}");
         let _ = fs::remove_dir_all(&root);
     }
 

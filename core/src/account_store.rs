@@ -77,6 +77,15 @@ impl Account {
         read_token(self.auth_value("refreshToken")?, key)
     }
 
+    /// 存档里的令牌是用哪套 at-rest 密钥封装的（明文存档返回 None）。
+    ///
+    /// 切号前用它判断「这份存档客户端还解不解得开」：keyId 和当前凭据文件
+    /// 的不一致时，写进去只会让客户端要求重新登录。
+    pub fn key_id(&self) -> Option<String> {
+        let value = self.doc.get("auth")?.get("accessToken")?;
+        crate::auth_crypto::field_key_id(value)
+    }
+
     /// 取这对令牌，**优先用 hub 自己的副本**。
     ///
     /// 客户端 5.12 之后拿不到密钥，存档解不开；但只要以前在能解密的时候

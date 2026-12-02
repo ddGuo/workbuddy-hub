@@ -97,6 +97,24 @@ pub fn is_encrypted(value: &serde_json::Value) -> bool {
         .unwrap_or(false)
 }
 
+/// 从 envelope 里读出 keyId（信封是明文 JSON，只有载荷加密）。
+pub fn envelope_key_id(envelope_b64: &str) -> Option<String> {
+    let raw = STANDARD.decode(envelope_b64.trim()).ok()?;
+    let env: Envelope = serde_json::from_slice(&raw).ok()?;
+    Some(env.key_id)
+}
+
+/// 从 `{"$wbEncrypted":1,"envelope":"..."}` 字段里读 keyId；明文返回 None。
+pub fn field_key_id(value: &serde_json::Value) -> Option<String> {
+    if !is_encrypted(value) {
+        return None;
+    }
+    value
+        .get("envelope")
+        .and_then(|v| v.as_str())
+        .and_then(envelope_key_id)
+}
+
 /// 解密一个 `{"$wbEncrypted":1,"envelope":"..."}` 字段。
 pub fn decrypt_field(envelope_b64: &str, at_rest: &AtRestKey) -> Result<String> {
     let raw = STANDARD

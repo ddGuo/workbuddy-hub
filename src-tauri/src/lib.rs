@@ -1582,6 +1582,42 @@ pub fn run() {
                 });
             }
 
+            // 老用户升级后的兼容动作：只要能读到密钥，就把**所有账号**的
+            // 明文令牌快照一份到 hub 副本。以后客户端不再提供密钥时，
+            // 签到 / 积分 / 导出还能靠副本继续跑。
+            {
+                use tauri::Emitter;
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(20));
+                    let Some(exe) = client_compat::find_exe() else {
+                        return;
+                    };
+                    if !client_compat::can_probe_secret(&exe) {
+                        return;
+                    }
+                    let Ok(secret) = client_compat::at_rest_secret(&exe) else {
+                        return;
+                    };
+                    let key = AtRestKey::from_secret(&secret);
+                    let Ok(dir) = client_compat::accounts_dir() else {
+                        return;
+                    };
+                    let Ok(list) = account_store::load(&dir) else {
+                        return;
+                    };
+                    let mut seeded = 0usize;
+                    for a in &list {
+                        if a.tokens(Some(&key)).is_ok() {
+                            seeded += 1;
+                        }
+                    }
+                    if seeded > 0 {
+                        let _ = handle.emit("accounts-updated", "");
+                    }
+                });
+            }
+
             // 账号资料：启动 8 秒后补一次（只有缺失或超过 7 天的才会真请求），
             // 之后每 10 分钟补一次 —— 取密钥失败一次不应该让手机号一直空着。
             {
