@@ -171,6 +171,8 @@ fn probe_blocking() -> Result<ProbeOut, String> {
     let exe = client_compat::find_exe();
     let at_rest_key_id = exe
         .as_deref()
+        // 不是 Electron 就别试了：跑一次只会把客户端窗口叫到前台
+        .filter(|path| client_compat::can_probe_secret(path))
         .and_then(|path| client_compat::at_rest_secret(path).ok())
         .map(|s| AtRestKey::from_secret(&s).key_id().to_string());
 
@@ -1010,34 +1012,42 @@ fn switch_apply_blocking(app: &tauri::AppHandle, target: &str) -> Result<String,
     }
 
     let exe = client_compat::find_exe().ok_or("找不到 WorkBuddy.exe")?;
+    let short = &account.uid[..account.uid.len().min(8)];
 
     let _ = app.emit("switch-progress", "正在读取账号密钥…");
-    // 用户主动点的确认，绕过失败冷却：上一次失败可能只是客户端刚在启动
-    let secret = client_compat::at_rest_secret_force(&exe).map_err(|e| e.to_string())?;
-    let key = AtRestKey::from_secret(&secret);
+    // 客户端 5.12 起可能拿不到 at-rest 密钥。这时仍然可以切号：
+    // 存档里的令牌就是本机客户端封装的，原样搬回去它自己解的开；
+    // 只是没法读明文做「登录态预检」。
+    let key = client_compat::at_rest_secret_force(&exe)
+        .ok()
+        .map(|secret| AtRestKey::from_secret(&secret));
+    if key.is_none() {
+        let _ = app.emit("switch-progress", "未取得客户端密钥，按原样搬运令牌");
+    }
 
-    // 切之前先问服务端这个令牌还认不认。失效的账号写进去，客户端启动后
-    // 只会把用户踢回登录页；不如在这里拦下来，并告诉用户去登录一次。
-    let _ = app.emit("switch-progress", "正在校验账号登录态…");
-    let short = &account.uid[..account.uid.len().min(8)];
-    let token = account
-        .access_token(&key)
-        .map_err(|e| format!("读取账号令牌失败：{e}"))?;
-    let probe = checkin::Credentials {
-        token: &token,
-        uid: &account.uid,
-        domain: &account.domain,
-    };
-    // access token 还没到期却被 401，说明会话已被服务端吊销（换机沿用旧存档、
-    // 在别处登录过同一账号），切过去只会被踢回登录页。
-    // 如果 access token 本来就过期了，客户端还能用 refresh token 续期，放行。
-    let access_expired = account.expires_at <= hub_core::now_secs();
-    if !access_expired
-        && matches!(credit::check_token(&probe), credit::TokenState::Invalid)
-    {
-        return Err(format!(
-            "TOKEN_EXPIRED:账号 {short} 的登录态已失效，请先在 WorkBuddy 客户端登录一次该账号，再回来切换"
-        ));
+    if let Some(key) = key.as_ref() {
+        // 切之前先问服务端这个令牌还认不认。失效的账号写进去，客户端启动后
+        // 只会把用户踢回登录页；不如在这里拦下来，并告诉用户去登录一次。
+        let _ = app.emit("switch-progress", "正在校验账号登录态…");
+        let token = account
+            .access_token(key)
+            .map_err(|e| format!("读取账号令牌失败：{e}"))?;
+        let probe = checkin::Credentials {
+            token: &token,
+            uid: &account.uid,
+            domain: &account.domain,
+        };
+        // access token 还没到期却被 401，说明会话已被服务端吊销（换机沿用旧存档、
+        // 在别处登录过同一账号），切过去只会被踢回登录页。
+        // 如果 access token 本来就过期了，客户端还能用 refresh token 续期，放行。
+        let access_expired = account.expires_at <= hub_core::now_secs();
+        if !access_expired
+            && matches!(credit::check_token(&probe), credit::TokenState::Invalid)
+        {
+            return Err(format!(
+                "TOKEN_EXPIRED:账号 {short} 的登录态已失效，请先在 WorkBuddy 客户端登录一次该账号，再回来切换"
+            ));
+        }
     }
 
     let db = db_path()?;
@@ -1046,7 +1056,7 @@ fn switch_apply_blocking(app: &tauri::AppHandle, target: &str) -> Result<String,
     let app2 = app.clone();
     daemon::switch_now(
         account,
-        &key,
+        key.as_ref(),
         &auth_path,
         &db,
         &ownership_path,
@@ -1318,6 +1328,14 @@ pub fn run() {
                     let mut last_full = 0i64;
                     loop {
                         let now = hub_core::now_secs();
+                        // 5.12 这类客户端取不到密钥：整轮跳过，别每 30 秒叫一次窗口
+                        let key_ok = client_compat::find_exe()
+                            .map(|exe| client_compat::can_probe_secret(&exe))
+                            .unwrap_or(false);
+                        if !key_ok {
+                            std::thread::sleep(std::time::Duration::from_secs(300));
+                            continue;
+                        }
                         if let Some(auth) = client_compat::auth_file() {
                             if let Ok(Some(seen)) = auth_seen::refresh(&auth) {
                                 let _ = credits_refresh_blocking(Some(&handle), Some(seen.uid));
@@ -1520,7 +1538,17 @@ pub fn run() {
                             .map(|p| checkin::CheckinStore::load(&p).auto)
                             .unwrap_or(true);
                         if auto {
-                            let _ = run_checkins(Some(&handle), None, false);
+                            // 拿不到密钥（客户端 5.12）就整轮跳过：
+                            // 签到必须要明文令牌，硬跑只会反复写失败记录。
+                            let key_ok = client_compat::find_exe()
+                                .map(|exe| {
+                                    client_compat::can_probe_secret(&exe)
+                                        && client_compat::at_rest_secret(&exe).is_ok()
+                                })
+                                .unwrap_or(false);
+                            if key_ok {
+                                let _ = run_checkins(Some(&handle), None, false);
+                            }
                         }
                         std::thread::sleep(std::time::Duration::from_secs(1800));
                     }

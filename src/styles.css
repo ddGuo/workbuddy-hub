@@ -933,6 +933,18 @@ input {
   white-space: nowrap;
 }
 
+.probe-note {
+  margin: 6px 0 0;
+  color: var(--warn);
+  font-size: 10.5px;
+  line-height: 1.6;
+}
+
+.probe-note b {
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
 .probe-row code {
   font-family: var(--mono);
   font-size: 10.5px;

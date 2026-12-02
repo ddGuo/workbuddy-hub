@@ -601,10 +601,15 @@ fn cached_failure() -> Option<String> {
 }
 
 fn cache_failure(msg: &str) {
-    // 「零输出」「RunAsNode 被禁用」都是结构性原因，冷却久一点：
-    // 这种机器上每探一次都可能把客户端窗口叫到前台。
-    let ttl = if msg.contains("没有任何输出") || msg.contains("RunAsNode") {
-        Duration::from_secs(1800)
+    // 「零输出」「RunAsNode 被禁用」「激活器外壳」都是结构性原因：
+    // 这台机器上再探多少次都一样，而且每探一次都可能把客户端窗口叫到前台。
+    // 所以冷却 24 小时，等用户点「更改」指定正确的 exe 或升级客户端。
+    let structural = msg.contains("没有任何输出")
+        || msg.contains("RunAsNode")
+        || msg.contains("activation-log")
+        || msg.contains("激活器");
+    let ttl = if structural {
+        Duration::from_secs(24 * 3600)
     } else {
         SECRET_FAILURE_TTL
     };
@@ -697,6 +702,14 @@ const FUSE_SENTINEL: &[u8] = b"dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX";
 /// 拿它跑 `ELECTRON_RUN_AS_NODE` 只会写激活日志。用它把这类外壳筛掉。
 pub fn is_electron_binary(exe: &Path) -> bool {
     run_as_node_disabled(exe).is_some()
+}
+
+/// 这台机器上还值得尝试取密钥吗？
+///
+/// 5.12 的外层激活器不是 Electron、或者客户端关掉了 RunAsNode 时，
+/// 再跑脚本只会把客户端窗口叫到前台、拿一堆日志回来。后台线程据此直接跳过。
+pub fn can_probe_secret(exe: &Path) -> bool {
+    is_electron_binary(exe) && run_as_node_disabled(exe) != Some(true)
 }
 
 /// 客户端是否**明确**关掉了 RunAsNode。`None` 表示没找到 fuse 信息（不是 Electron）。

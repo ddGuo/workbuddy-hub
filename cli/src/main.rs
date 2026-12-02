@@ -820,13 +820,15 @@ fn cmd_watch(args: &[String]) -> Result<()> {
 
             let exe = client_compat::find_exe()
                 .ok_or_else(|| anyhow::anyhow!("找不到 WorkBuddy.exe"))?;
-            let secret = client_compat::at_rest_secret(&exe)?;
-            let key = AtRestKey::from_secret(&secret);
+            // 5.12 起可能拿不到密钥；没有也能切（原样搬运令牌信封）
+            let key = client_compat::at_rest_secret(&exe)
+                .ok()
+                .map(|s| AtRestKey::from_secret(&s));
 
             println!("  动作   : 切换到 {}", &target.uid[..8]);
             match daemon::switch_now(
                 &target,
-                &key,
+                key.as_ref(),
                 &auth_path,
                 &db,
                 &ownership_path,
@@ -993,15 +995,16 @@ fn cmd_switch(args: &[String]) -> Result<()> {
 
     let exe = client_compat::find_exe()
         .ok_or_else(|| anyhow::anyhow!("找不到 WorkBuddy.exe"))?;
-    let secret = client_compat::at_rest_secret(&exe)?;
-    let key = AtRestKey::from_secret(&secret);
+    let key = client_compat::at_rest_secret(&exe)
+        .ok()
+        .map(|s| AtRestKey::from_secret(&s));
 
     let backup_dir = client_compat::data_root()?
         .parent()
         .map(|p| p.join(".workbuddy-hub/backups"))
         .unwrap_or_else(|| PathBuf::from(".workbuddy-hub/backups"));
 
-    let report = switch_engine::apply(target, &key, &auth_path, &backup_dir, !force)?;
+    let report = switch_engine::apply(target, key.as_ref(), &auth_path, &backup_dir, !force)?;
 
     println!("== 执行 ==");
     for s in &report.steps {

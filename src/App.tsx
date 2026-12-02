@@ -609,6 +609,9 @@ export default function App() {
     );
   }, [accounts, activeLimit, current, limitsByUid]);
 
+  // 客户端 5.12 起可能拿不到 at-rest 密钥：签到/积分/导出不可用，切号仍可用
+  const keyMissing = !!info && !info.at_rest_key_id;
+
   const nowSec = Math.floor(Date.now() / 1000);
   const isExpired = (a: AccountSummary) => a.refresh_expires_at <= nowSec;
   const loggedIn = auth ? auth.logged_in : true;
@@ -1046,14 +1049,24 @@ export default function App() {
               <button
                 className="rail-act"
                 onClick={() => void startExport()}
-                title="导出凭据（密码加密，可拷到别的电脑导入）"
+                disabled={keyMissing}
+                title={
+                  keyMissing
+                    ? '客户端未提供密钥，无法解密账号令牌，导出不可用'
+                    : '导出凭据（密码加密，可拷到别的电脑导入）'
+                }
               >
                 导出
               </button>
               <button
                 className="rail-act"
                 onClick={() => void startImport()}
-                title="从导出的文件导入凭据"
+                disabled={keyMissing}
+                title={
+                  keyMissing
+                    ? '客户端未提供密钥，无法用本机密钥重新封装，导入不可用'
+                    : '从导出的文件导入凭据'
+                }
               >
                 导入
               </button>
@@ -1230,15 +1243,18 @@ export default function App() {
                 <i style={{ width: `${checkinPct}%` }} />
               </div>
               <p className="checkin-note">
-                {checkinBusy
-                  ? checkinStep || '正在签到…'
-                  : checkin?.last_summary || '还没有签到记录'}
+                {keyMissing
+                  ? '客户端未提供密钥，签到与积分已停用'
+                  : checkinBusy
+                    ? checkinStep || '正在签到…'
+                    : checkin?.last_summary || '还没有签到记录'}
               </p>
               <div className="checkin-actions">
                 <button
                   className="btn sm primary"
                   onClick={() => void doCheckin()}
-                  disabled={checkinBusy || accounts.length === 0}
+                  disabled={checkinBusy || accounts.length === 0 || keyMissing}
+                  title={keyMissing ? '客户端未提供密钥，签到不可用' : undefined}
                 >
                   {checkinBusy ? '签到中…' : '立即签到'}
                 </button>
@@ -1246,7 +1262,14 @@ export default function App() {
                   className={`toggle ${checkin?.auto ? 'on' : ''}`}
                   onClick={() => void toggleAutoCheckin(!checkin?.auto)}
                   aria-pressed={!!checkin?.auto}
-                  title={checkin?.auto ? '自动签到已开启' : '自动签到已关闭'}
+                  disabled={keyMissing}
+                  title={
+                    keyMissing
+                      ? '客户端未提供密钥，自动签到不可用'
+                      : checkin?.auto
+                        ? '自动签到已开启'
+                        : '自动签到已关闭'
+                  }
                 >
                   <i />
                 </button>
@@ -1293,8 +1316,16 @@ export default function App() {
                 </div>
                 <div className="probe-row">
                   <span>密钥</span>
-                  <code>{info.at_rest_key_id ?? '—'}</code>
+                  <code title={info.at_rest_key_id ? undefined : '客户端未提供 at-rest 密钥'}>
+                    {info.at_rest_key_id ?? '不可用'}
+                  </code>
                 </div>
+                {!info.at_rest_key_id && (
+                  <p className="probe-note">
+                    客户端未提供密钥（5.12 起常见）：签到、积分、导出已停用；
+                    <b>切号不受影响</b>，令牌按原样搬运。
+                  </p>
+                )}
                 <div className="probe-row">
                   <span>开机自启</span>
                   <button

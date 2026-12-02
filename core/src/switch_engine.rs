@@ -85,7 +85,7 @@ pub fn plan(
 /// 不碰客户端进程、不改 auth 文件。
 pub fn apply(
     target: &Account,
-    key: &AtRestKey,
+    key: Option<&AtRestKey>,
     auth_path: &Path,
     backup_dir: &Path,
     dry_run: bool,
@@ -105,18 +105,44 @@ pub fn apply(
     let current: Value = serde_json::from_str(&text).context("凭据文件不是合法 JSON")?;
     steps.push("读取当前凭据文件".into());
 
-    // 2. 取目标账号的明文令牌
-    let access = target.access_token(key)?;
-    let refresh = target.refresh_token(key)?;
-    steps.push("解密目标账号令牌".into());
-
-    // 3. 用客户端 at-rest 密钥重新封装
-    let access_env = encrypt_field(&access, key, None)?;
-    let refresh_env = encrypt_field(&refresh, key, None)?;
-    steps.push("用 at-rest 密钥重新封装令牌".into());
+    // 2~3. 拿到要写入的令牌字段
+    //
+    // 有密钥：解开存档里的令牌，再用本机密钥重新封装（跨机器存档也能用）。
+    // 没密钥（客户端 5.12 不再提供）：**原样搬运客户端自己的信封**——
+    // 存档就是这台机器上的客户端写的，它启动后自己能解开，hub 不需要知道明文。
+    let (access_v, refresh_v) = match key {
+        Some(k) => {
+            let access = target.access_token(k)?;
+            let refresh = target.refresh_token(k)?;
+            steps.push("解密目标账号令牌".into());
+            let a = encrypt_field(&access, k, None)?;
+            let r = encrypt_field(&refresh, k, None)?;
+            steps.push("用 at-rest 密钥重新封装令牌".into());
+            (
+                json!({ "$wbEncrypted": 1, "envelope": a }),
+                json!({ "$wbEncrypted": 1, "envelope": r }),
+            )
+        }
+        None => {
+            let a = target.auth_value("accessToken")?.clone();
+            let r = target.auth_value("refreshToken")?.clone();
+            // 没加密的存档必须靠密钥重新封装；拿不到密钥就只能报错，
+            // 免得把明文写进客户端凭据文件（客户端可能不认）。
+            if !crate::auth_crypto::is_encrypted(&a)
+                || !crate::auth_crypto::is_encrypted(&r)
+            {
+                bail!(
+                    "存档 {} 里的令牌是明文，需要客户端密钥才能写入；请先在客户端登录一次该账号",
+                    &target.uid[..target.uid.len().min(8)]
+                );
+            }
+            steps.push("直接搬运客户端令牌信封（无需本机密钥）".into());
+            (a, r)
+        }
+    };
 
     // 4. 组装新文档：替换 auth、account 与会话快照，保留其余结构
-    let next = build_next(&current, target, &access_env, &refresh_env)?;
+    let next = build_next(&current, target, &access_v, &refresh_v)?;
     report.written_fields = vec![
         "auth.accessToken".into(),
         "auth.refreshToken".into(),
@@ -258,22 +284,16 @@ pub fn current_uid(auth_path: &Path) -> Result<String> {
 fn build_next(
     current: &Value,
     target: &crate::account_store::Account,
-    access_env: &str,
-    refresh_env: &str,
+    access_token: &Value,
+    refresh_token: &Value,
 ) -> Result<Value> {
     let mut next = current.clone();
     let auth = next
         .get_mut("auth")
         .and_then(|v| v.as_object_mut())
         .context("凭据文件缺少 auth 对象")?;
-    auth.insert(
-        "accessToken".into(),
-        json!({ "$wbEncrypted": 1, "envelope": access_env }),
-    );
-    auth.insert(
-        "refreshToken".into(),
-        json!({ "$wbEncrypted": 1, "envelope": refresh_env }),
-    );
+    auth.insert("accessToken".into(), access_token.clone());
+    auth.insert("refreshToken".into(), refresh_token.clone());
     // 账号库对外是归一化后的秒；客户端凭据文件用毫秒。
     let expires_ms = target.expires_at.saturating_mul(1000);
     let refresh_ms = target.refresh_expires_at.saturating_mul(1000);
@@ -340,7 +360,7 @@ mod tests {
             doc: Value::Null,
         };
 
-        let next = build_next(&current, &target, "a", "r").unwrap();
+        let next = build_next(&current, &target, &json!("a"), &json!("r")).unwrap();
         // 客户端是毫秒：写秒等于 1970 年过期
         assert_eq!(next["auth"]["expiresAt"], 1_795_082_450_000_i64);
         assert_eq!(next["auth"]["refreshExpiresAt"], 1_795_255_250_000_i64);
@@ -350,6 +370,75 @@ mod tests {
         assert_eq!(next["accounts"][0]["uid"], "new");
         assert_eq!(next["allAccounts"][0]["uid"], "new");
         assert!(next["allAccounts"][0].get("phoneNumber").is_none());
+    }
+
+    #[test]
+    fn keyless_apply_copies_client_envelope() {
+        let root = std::env::temp_dir().join(format!("hub-switch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let auth = root.join("workbuddy-desktop.info");
+        fs::write(
+            &auth,
+            json!({
+                "auth": {
+                    "accessToken": { "$wbEncrypted": 1, "envelope": "old-a" },
+                    "refreshToken": { "$wbEncrypted": 1, "envelope": "old-r" }
+                },
+                "account": { "uid": "old" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let target = crate::account_store::Account {
+            uid: "new".into(),
+            file: "f.json".into(),
+            path: std::path::PathBuf::new(),
+            domain: "www.workbuddy.cn".into(),
+            expires_at: 1,
+            refresh_expires_at: 2,
+            doc: json!({
+                "auth": {
+                    "accessToken": { "$wbEncrypted": 1, "envelope": "keep-a" },
+                    "refreshToken": { "$wbEncrypted": 1, "envelope": "keep-r" }
+                }
+            }),
+        };
+
+        // key=None：不解密，原样把客户端信封搬过去
+        let report = apply(&target, None, &auth, &root.join("bak"), false).unwrap();
+        assert!(report.backup_path.is_some(), "写之前要备份");
+        let written: Value =
+            serde_json::from_str(&fs::read_to_string(&auth).unwrap()).unwrap();
+        assert_eq!(written["auth"]["accessToken"]["envelope"], "keep-a");
+        assert_eq!(written["auth"]["refreshToken"]["envelope"], "keep-r");
+        assert_eq!(written["account"]["uid"], "new");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keyless_apply_rejects_plaintext_storage() {
+        let root = std::env::temp_dir().join(format!("hub-switch-plain-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let auth = root.join("workbuddy-desktop.info");
+        fs::write(&auth, json!({ "auth": {}, "account": { "uid": "old" } }).to_string()).unwrap();
+
+        let target = crate::account_store::Account {
+            uid: "new".into(),
+            file: "f.json".into(),
+            path: std::path::PathBuf::new(),
+            domain: String::new(),
+            expires_at: 1,
+            refresh_expires_at: 2,
+            doc: json!({ "auth": { "accessToken": "plain-a", "refreshToken": "plain-r" } }),
+        };
+        let err = apply(&target, None, &auth, &root.join("bak"), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("明文"), "{err}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

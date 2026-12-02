@@ -60,7 +60,8 @@ impl Account {
         }
     }
 
-    fn auth_value(&self, field: &str) -> Result<&Value> {
+    /// 取 `auth.<field>` 的原始 JSON（可能是加密信封，也可能是明文）。
+    pub fn auth_value(&self, field: &str) -> Result<&Value> {
         self.doc
             .get("auth")
             .and_then(|a| a.get(field))

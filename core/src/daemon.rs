@@ -205,7 +205,7 @@ pub fn check_switchable(
 /// 而不是让用户对着一个没有反馈的按钮干等十几秒。
 pub fn switch_now(
     target: &crate::account_store::Account,
-    at_rest: &crate::auth_crypto::AtRestKey,
+    at_rest: Option<&crate::auth_crypto::AtRestKey>,
     auth_path: &Path,
     db: &Path,
     ownership_path: &Path,
