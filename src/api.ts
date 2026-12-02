@@ -144,6 +144,11 @@ export async function unifyStatus(): Promise<Ownership> {
   return invoke<Ownership>('unify_status');
 }
 
+export async function setClientExe(path: string): Promise<string> {
+  if (!isTauri) throw new Error('浏览器预览不支持设置客户端路径');
+  return invoke<string>('set_client_exe', { path });
+}
+
 export async function deleteAccount(uid: string): Promise<void> {
   if (!isTauri) throw new Error('浏览器预览不支持删除账号');
   return invoke<void>('delete_account', { uid });

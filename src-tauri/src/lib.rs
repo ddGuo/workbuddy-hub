@@ -197,6 +197,29 @@ fn list_accounts() -> Result<Vec<account_store::AccountSummary>, String> {
     Ok(accounts.iter().map(|a| a.summary()).collect())
 }
 
+/// 手动指定客户端可执行文件。
+///
+/// 5.12 起客户端外面套了激活器，自动探测可能只找到外壳；
+/// 用户在界面上选中真正的主程序后存进 `~/.workbuddy-hub/config.json`。
+#[tauri::command]
+async fn set_client_exe(path: String) -> Result<String, String> {
+    on_blocking(move || {
+        let exe = std::path::PathBuf::from(path.trim());
+        if !exe.is_file() {
+            return Err(format!("文件不存在：{}", exe.display()));
+        }
+        client_compat::set_configured_exe(&exe).map_err(|e| e.to_string())?;
+        match client_compat::at_rest_secret_force(&exe) {
+            Ok(secret) => {
+                let key = AtRestKey::from_secret(&secret);
+                Ok(format!("已设置客户端：{}（密钥可读，keyId={}）", exe.display(), key.key_id()))
+            }
+            Err(e) => Err(format!("路径已保存，但读密钥仍失败：{e}")),
+        }
+    })
+    .await
+}
+
 /// 删除本机账号存档。当前正在使用的账号不允许删。
 #[tauri::command]
 async fn delete_account(app: tauri::AppHandle, uid: String) -> Result<(), String> {
@@ -1540,6 +1563,7 @@ pub fn run() {
             export_credentials,
             import_credentials,
             delete_account,
+            set_client_exe,
             checkin_run,
             checkin_set_auto,
             profiles_overview,

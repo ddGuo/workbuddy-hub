@@ -421,8 +421,10 @@ hub 会在切换前先校验：**访问令牌还没到期却返回 401**（说�
 - 会扫安装目录（最多三层）里真正带 `resources/app.asar` 的 `WorkBuddy*.exe`，
   优先用那个跑脚本；
 - 扫不到时解析激活器日志里的 `launchchild-started pid=…`，顺着子进程取路径再试一次；
-- 兜底仍然失败时，用 `hub secret --exe <路径>` 试一次（不打印密钥），
-  确认哪个 exe 能用后，设 `WORKBUDDY_ELECTRON_BIN` 指向它。
+- 用二进制里的 fuse 哨兵区分「Electron 本体」和「激活器外壳」，外壳不再被当成主程序；
+- 兜底仍然失败时，界面上点「客户端」那一行的 **更改**，直接选中真正的主程序
+  （存进 `~/.workbuddy-hub/config.json`，之后优先用它）；也可以用
+  `hub set-client-exe <路径>` 或 `hub secret --exe <路径>` 验证（不打印密钥）。
 
 **客户端更新后提示「客户端输出里找不到 JSON」。**
 新版客户端 `loggerGet()` 可能返回对象而不是字符串，旧代码用 `String(...)` 会得到

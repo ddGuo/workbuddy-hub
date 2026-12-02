@@ -919,6 +919,20 @@ input {
   color: var(--ink-3);
 }
 
+.probe-exe {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.probe-exe code {
+  max-width: 118px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .probe-row code {
   font-family: var(--mono);
   font-size: 10.5px;

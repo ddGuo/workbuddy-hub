@@ -14,6 +14,7 @@ import {
   creditsRefresh,
   probeModel,
   exportCredentials,
+  setClientExe,
   deleteAccount,
   importCredentials,
   syncAccounts,
@@ -724,6 +725,24 @@ export default function App() {
     }
   }
 
+  async function pickClientExe() {
+    try {
+      const picked = await openDialog({
+        multiple: false,
+        directory: false,
+        filters: [{ name: '客户端程序', extensions: ['exe'] }],
+      });
+      const path = Array.isArray(picked) ? picked[0] : picked;
+      if (!path) return;
+      const msg = await setClientExe(path);
+      setToast({ kind: 'ok', text: msg });
+      await load();
+    } catch (e) {
+      setToast({ kind: 'err', text: describeError(e).text });
+      await load();
+    }
+  }
+
   async function confirmDelete() {
     if (!delTarget || delBusy) return;
     setDelBusy(true);
@@ -1255,7 +1274,18 @@ export default function App() {
               <section className="side-card probe">
                 <div className="probe-row">
                   <span>客户端</span>
-                  <code>{info.exe ? '已找到' : '未找到'}</code>
+                  <span className="probe-exe">
+                    <code title={info.exe ?? ''}>
+                      {info.exe ? shortPath(info.exe) : '未找到'}
+                    </code>
+                    <button
+                      className="mini"
+                      title="自动探测不到时，手动指定客户端主程序（不是激活器）"
+                      onClick={() => void pickClientExe()}
+                    >
+                      更改
+                    </button>
+                  </span>
                 </div>
                 <div className="probe-row">
                   <span>数据库</span>

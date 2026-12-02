@@ -33,6 +33,7 @@ fn main() -> Result<()> {
         "probe" => cmd_probe(),
         "quit-client" => cmd_quit_client(&args[1..]),
         "secret" => cmd_secret(&args[1..]),
+        "set-client-exe" => cmd_set_client_exe(&args[1..]),
         "accounts" => cmd_accounts(),
         "tasks" => cmd_tasks(&args[1..]),
         "verify" => cmd_verify(),
@@ -64,6 +65,7 @@ fn print_help() {
     println!();
     println!("  probe      探测客户端位置、凭据文件、数据目录");
     println!("  secret     逐个候选试探 at-rest 密钥（可加 --exe <path> 指定客户端），不打印密钥");
+    println!("  set-client-exe 手动指定客户端主程序：hub set-client-exe <路径>");
     println!("  accounts   列出账号库（含任务数、凭据到期）");
     println!("  tasks      列出所有账号的任务（可加 --uid <前缀> 过滤）");
     println!("  verify     用 at-rest 密钥逐个解密账号凭据，验证可用性");
@@ -151,6 +153,23 @@ fn cmd_probe() -> Result<()> {
         for line in client_compat::probe_report().lines() {
             println!("  {line}");
         }
+    }
+    Ok(())
+}
+
+fn cmd_set_client_exe(args: &[String]) -> Result<()> {
+    let path = args
+        .first()
+        .context("用法：hub set-client-exe <WorkBuddy.exe 的完整路径>")?;
+    let exe = PathBuf::from(path);
+    if !exe.is_file() {
+        bail!("文件不存在：{}", exe.display());
+    }
+    client_compat::set_configured_exe(&exe)?;
+    println!("已设置客户端：{}", exe.display());
+    println!();
+    for line in client_compat::probe_report_for(Some(&exe)).lines() {
+        println!("  {line}");
     }
     Ok(())
 }

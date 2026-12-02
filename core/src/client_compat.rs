@@ -6,6 +6,7 @@
 
 use crate::proc;
 use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -207,6 +208,47 @@ fn parse_install_line(line: &str) -> Option<PathBuf> {
     }
 }
 
+/// hub 自己的配置（`~/.workbuddy-hub/config.json`）。
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct HubConfig {
+    /// 手动指定的客户端可执行文件；为空时自动探测
+    #[serde(default)]
+    client_exe: String,
+}
+
+fn config_path() -> Option<PathBuf> {
+    hub_dir().ok().map(|d| d.join("config.json"))
+}
+
+/// 用户手动指定、且仍然存在的客户端程序。
+pub fn configured_exe() -> Option<PathBuf> {
+    let text = std::fs::read_to_string(config_path()?).ok()?;
+    let cfg: HubConfig = serde_json::from_str(&text).ok()?;
+    let value = cfg.client_exe.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let exe = PathBuf::from(value);
+    exe.is_file().then_some(exe)
+}
+
+/// 保存手动指定的客户端程序路径，并清掉探测/密钥缓存。
+pub fn set_configured_exe(exe: &Path) -> Result<()> {
+    let dir = hub_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    let cfg = HubConfig {
+        client_exe: exe.display().to_string(),
+    };
+    std::fs::write(dir.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
+    if let Some(cache) = EXE_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = None;
+        }
+    }
+    invalidate_at_rest_secret();
+    Ok(())
+}
+
 static EXE_CACHE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 
 /// 在候选里找第一个真实存在的（结果缓存，避免每 30 秒重复探测）。
@@ -214,6 +256,10 @@ static EXE_CACHE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 /// 优先挑**真正的 Electron 主程序**（目录下有 `resources/app.asar`）：
 /// 同一台机器上可能同时存在启动器与主程序，启动器也能 `-e`，但什么都不输出。
 pub fn find_exe() -> Option<PathBuf> {
+    // 用户手动指定过就用它：5.12 这类套壳安装，自动探测不一定找得到
+    if let Some(p) = configured_exe() {
+        return Some(p);
+    }
     let cache = EXE_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock() {
         if let Some(p) = guard.as_ref() {
@@ -225,8 +271,15 @@ pub fn find_exe() -> Option<PathBuf> {
     let existing: Vec<PathBuf> = exe_candidates().into_iter().filter(|p| p.is_file()).collect();
     let found = existing
         .iter()
-        .find(|p| looks_like_electron_app(p.as_path()))
+        // Electron 本体优先：外壳虽然也有 resources，但跑不了 Node 模式
+        .find(|p| is_electron_binary(p.as_path()))
         .cloned()
+        .or_else(|| {
+            existing
+                .iter()
+                .find(|p| looks_like_electron_app(p.as_path()))
+                .cloned()
+        })
         .or_else(|| existing.first().cloned());
     if let Ok(mut guard) = cache.lock() {
         *guard = found.clone();
@@ -399,7 +452,7 @@ struct CachedSecret {
 static SECRET_CACHE: OnceLock<Mutex<Option<CachedSecret>>> = OnceLock::new();
 static SECRET_FAILURE: OnceLock<Mutex<Option<(Instant, Duration, String)>>> = OnceLock::new();
 /// 每个 exe 的 fuse 结论（路径 + 文件大小时有效）。
-static FUSE_CACHE: OnceLock<Mutex<Vec<(PathBuf, u64, bool)>>> = OnceLock::new();
+static FUSE_CACHE: OnceLock<Mutex<Vec<(PathBuf, u64, Option<bool>)>>> = OnceLock::new();
 /// 同一时刻只允许一个探测进程：并发调用时不要各起一个 Electron。
 static SECRET_PROBE: Mutex<()> = Mutex::new(());
 
@@ -453,6 +506,12 @@ fn at_rest_secret_inner(exe: &Path, ignore_failure: bool) -> Result<String> {
     // Electron 本体。顺着这个 PID 拿路径再试一次，就能自动绕过外壳。
     if let Some(pid) = notes.iter().find_map(|n| child_pid_from_log(n)) {
         if let Some(path) = pid_to_path(pid) {
+            // 记下外壳是怎么拉起子进程的，排查时能看出有没有额外参数
+            write_probe_log(&format!(
+                "激活器子进程 pid={pid}：{}｜{}",
+                path.display(),
+                pid_command_line(pid).unwrap_or_default()
+            ));
             if path.is_file() && !candidates.contains(&path) {
                 match probe_secret_once(&path, candidates.len()) {
                     Ok(secret) => {
@@ -598,7 +657,7 @@ fn probe_candidates(exe: &Path) -> Vec<PathBuf> {
     let mut raw: Vec<PathBuf> = Vec::new();
     // 外层激活器（没有 resources/app.asar）先跳过：跑它只会拉起 GUI，
     // 拿到的就是 `activation-log launch ...` 这种输出，白等一个超时。
-    if exe.is_file() && looks_like_electron_app(exe) {
+    if exe.is_file() && is_electron_binary(exe) {
         raw.push(exe.to_path_buf());
     }
     for cand in exe_candidates() {
@@ -608,7 +667,7 @@ fn probe_candidates(exe: &Path) -> Vec<PathBuf> {
         if !cand.is_file() || raw.contains(&cand) {
             continue;
         }
-        if !looks_like_electron_app(&cand) {
+        if !is_electron_binary(&cand) {
             continue;
         }
         raw.push(cand);
@@ -632,6 +691,14 @@ fn probe_candidates(exe: &Path) -> Vec<PathBuf> {
 /// 在跑，第二个进程把 argv 转给主实例就退出，退出码 0、stdout/stderr 全空。
 const FUSE_SENTINEL: &[u8] = b"dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX";
 
+/// 这个 exe 是不是 Electron 本体（二进制里有 fuse 哨兵串）。
+///
+/// 5.12 的外层激活器虽然挨着 `resources/`，但不是 Electron：
+/// 拿它跑 `ELECTRON_RUN_AS_NODE` 只会写激活日志。用它把这类外壳筛掉。
+pub fn is_electron_binary(exe: &Path) -> bool {
+    run_as_node_disabled(exe).is_some()
+}
+
 /// 客户端是否**明确**关掉了 RunAsNode。`None` 表示没找到 fuse 信息（不是 Electron）。
 ///
 /// 结果按「路径 + 文件大小」缓存：这是 200MB 的 exe，不缓存等于每轮都读一遍。
@@ -642,7 +709,7 @@ fn run_as_node_disabled(exe: &Path) -> Option<bool> {
     let cache = FUSE_CACHE.get_or_init(|| Mutex::new(Vec::new()));
     if let Ok(guard) = cache.lock() {
         if let Some((_, _, v)) = guard.iter().find(|(p, l, _)| p.as_path() == exe && *l == len) {
-            return Some(*v);
+            return *v;
         }
     }
 
@@ -670,10 +737,8 @@ fn run_as_node_disabled(exe: &Path) -> Option<bool> {
         tail = window[window.len() - keep..].to_vec();
     }
 
-    if let Some(v) = found {
-        if let Ok(mut guard) = cache.lock() {
-            guard.push((exe.to_path_buf(), len, v));
-        }
+    if let Ok(mut guard) = cache.lock() {
+        guard.push((exe.to_path_buf(), len, found));
     }
     found
 }
@@ -748,7 +813,7 @@ fn nested_electron_candidates(root: &Path) -> Vec<PathBuf> {
                     .unwrap_or(false);
                 // 只认客户端自己的可执行文件：同目录下的 RepairApp.exe /
                 // Uninstall WorkBuddy.exe 也挨着 resources，容易被误判成运行时
-                if is_exe && is_client_exe(&path) && looks_like_electron_app(&path) {
+                if is_exe && is_client_exe(&path) && is_electron_binary(&path) {
                     out.push(path);
                 }
             }
@@ -795,6 +860,18 @@ fn pid_to_path(pid: u32) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// 某个 PID 的完整命令行（进程已退出时返回 None）。
+fn pid_command_line(pid: u32) -> Option<String> {
+    let script =
+        format!("(Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\").CommandLine");
+    let out = proc::hidden("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
 pub fn probe_report() -> String {
     probe_report_for(None)
 }
@@ -810,6 +887,9 @@ pub fn probe_report_for(exe_override: Option<&Path>) -> String {
         Some(p) => {
             lines.push(format!("客户端主程序：{}", p.display()));
             lines.push(format!("Electron 目录（有 resources）：{}", looks_like_electron_app(p)));
+            // 5.12 的激活器也挨着 resources，但不是 Electron：靠二进制里的
+            // fuse 哨兵区分，避免把它当成能跑 Node 模式的主程序。
+            lines.push(format!("Electron 本体（含 fuse 哨兵）：{}", is_electron_binary(p)));
             lines.push(format!(
                 "RunAsNode fuse：{}",
                 match run_as_node_disabled(p) {
