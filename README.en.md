@@ -388,6 +388,13 @@ Credential format and crypto details: [technical notes, section 10](docs/workbud
 
 ## FAQ
 
+**Client 5.12+ reports "cannot read client key", with `activation-log launch … launchchild-started pid=…` in the output.**
+From 5.12 the install-root `WorkBuddy.exe` is only an activation launcher: it spawns a child and
+ignores `ELECTRON_RUN_AS_NODE`, so the script never runs. Since 0.1.21 hub scans the install
+directory (up to 3 levels) for a real `WorkBuddy*.exe` sitting next to `resources/app.asar`, falls
+back to the `launchchild-started pid=…` in the launcher log, and lets you pin one explicitly with
+`hub secret --exe <path>` or `WORKBUDDY_ELECTRON_BIN`.
+
 **The window is black with only a title bar.**
 Check the launch environment first: when started from a terminal that injects sandbox components,
 the WebView2 child gets a third-party DLL injected (on this machine `tsbx.dll`) and the renderer

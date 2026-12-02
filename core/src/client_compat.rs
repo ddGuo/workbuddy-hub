@@ -58,6 +58,15 @@ pub fn exe_candidates() -> Vec<PathBuf> {
         out.push(p);
     }
 
+    // 3. 安装目录里真正的 Electron 运行时（5.12+ 的外层激活器不算）
+    if let Some(base) = out.first().and_then(|p| p.parent()) {
+        for cand in nested_electron_candidates(base) {
+            if !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+    }
+
     #[cfg(target_os = "windows")]
     {
         // 注册表卸载项 / 开始菜单快捷方式（新机器装在非标准目录时最有用）
@@ -229,32 +238,33 @@ pub fn find_exe() -> Option<PathBuf> {
 /// 不引第三方依赖，解析 CSV 输出即可。
 #[cfg(target_os = "windows")]
 fn running_process_path() -> Option<PathBuf> {
-    let out = proc::hidden("tasklist")
-        .args(["/FI", "IMAGENAME eq WorkBuddy.exe", "/FO", "CSV", "/NH"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    if !text.contains("WorkBuddy.exe") {
-        return None;
-    }
-    // 拿不到路径时退回 PowerShell 查询；可能有多个进程，取第一个真程序
+    // 5.12+ 的进程名不一定是 `WorkBuddy.exe`（外壳会拉起别的镜像），
+    // 所以不再用 tasklist 先卡一道，直接按名字里带 WorkBuddy 全查一遍，
+    // 并排掉 hub 自己。
     let ps = proc::hidden("powershell")
         .args([
             "-NoProfile",
             "-Command",
-            "(Get-Process WorkBuddy -ErrorAction SilentlyContinue | ForEach-Object { $_.Path } | Select-Object -Unique)",
+            "Get-CimInstance Win32_Process | Where-Object { $_.Name -like '*WorkBuddy*' -and $_.ExecutablePath } | ForEach-Object { $_.ExecutablePath } | Select-Object -Unique",
         ])
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&ps.stdout);
+    let me = std::env::current_exe().ok();
     let paths: Vec<PathBuf> = text
         .lines()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+        .filter(|p| {
+            // hub 自己叫 workbuddy-hub.exe，别把自己当成客户端
+            match &me {
+                Some(m) => !p
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&m.to_string_lossy()),
+                None => true,
+            }
+        })
         .collect();
     paths
         .iter()
@@ -438,6 +448,28 @@ fn at_rest_secret_inner(exe: &Path, ignore_failure: bool) -> Result<String> {
         }
     }
 
+    // 5.12+ 的激活器会把拉起的子进程 PID 写进日志
+    // （`activation-log launchchild-started pid=28004`）——那个子进程才是
+    // Electron 本体。顺着这个 PID 拿路径再试一次，就能自动绕过外壳。
+    if let Some(pid) = notes.iter().find_map(|n| child_pid_from_log(n)) {
+        if let Some(path) = pid_to_path(pid) {
+            if path.is_file() && !candidates.contains(&path) {
+                match probe_secret_once(&path, candidates.len()) {
+                    Ok(secret) => {
+                        cache_secret(&secret);
+                        clear_failure();
+                        write_probe_log(&format!(
+                            "取密钥成功：{}（激活器子进程 pid={pid}）",
+                            path.display()
+                        ));
+                        return Ok(secret);
+                    }
+                    Err(e) => notes.push(format!("{}：{e}", path.display())),
+                }
+            }
+        }
+    }
+
     let detail = if notes.is_empty() {
         if run_as_node_disabled(exe) == Some(true) {
             format!(
@@ -448,7 +480,16 @@ fn at_rest_secret_inner(exe: &Path, ignore_failure: bool) -> Result<String> {
             format!("不是可执行文件：{}", exe.display())
         }
     } else {
-        notes.join("；")
+        let mut text = notes.join("；");
+        // 5.12 的激活器会写这些日志，说明我们跑的是外壳而不是 Electron
+        if text.contains("activation-log") || text.contains("launchchild-started") {
+            text.push_str(
+                "；这是客户端的激活器外壳，不是 Electron 本体。\
+                 请把安装目录里带 resources\\app.asar 的那个 exe 路径发我，\
+                 或用环境变量 WORKBUDDY_ELECTRON_BIN 指向它",
+            );
+        }
+        text
     };
     let msg = format!("读不到客户端密钥。{detail}");
     write_probe_log(&msg);
@@ -555,11 +596,13 @@ fn write_probe_log(detail: &str) {
 /// 拿它们跑脚本只会得到零输出。
 fn probe_candidates(exe: &Path) -> Vec<PathBuf> {
     let mut raw: Vec<PathBuf> = Vec::new();
-    if exe.is_file() {
+    // 外层激活器（没有 resources/app.asar）先跳过：跑它只会拉起 GUI，
+    // 拿到的就是 `activation-log launch ...` 这种输出，白等一个超时。
+    if exe.is_file() && looks_like_electron_app(exe) {
         raw.push(exe.to_path_buf());
     }
     for cand in exe_candidates() {
-        if raw.len() >= 4 {
+        if raw.len() >= 6 {
             break;
         }
         if !cand.is_file() || raw.contains(&cand) {
@@ -569,6 +612,11 @@ fn probe_candidates(exe: &Path) -> Vec<PathBuf> {
             continue;
         }
         raw.push(cand);
+    }
+    // 一个像样的候选都没有时，仍然跑一次原始 exe：
+    // 失败输出（例如激活器日志）是排查的唯一线索。
+    if raw.is_empty() && exe.is_file() {
+        raw.push(exe.to_path_buf());
     }
     // 明确关掉 RunAsNode 的客户端连试都别试：那等于把它当普通 GUI 启动一次，
     // 除了把客户端窗口叫到前台、什么都不产出。
@@ -659,12 +707,104 @@ fn looks_like_electron_app(exe: &Path) -> bool {
     res.join("app.asar").is_file() || res.join("app").is_dir() || res.join("default_app.asar").is_file()
 }
 
+/// 文件名像不像客户端本体（`WorkBuddy.exe` / `WorkBuddyApp.exe`）。
+fn is_client_exe(exe: &Path) -> bool {
+    exe.file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| {
+            let lower = s.to_lowercase();
+            lower.starts_with("workbuddy") && lower.ends_with(".exe")
+        })
+        .unwrap_or(false)
+}
+
+/// 客户端安装目录里真正带 Electron 资源的可执行文件。
+///
+/// 5.12 起客户端外面套了一层「激活器」：根目录的 `WorkBuddy.exe` 只写
+/// `activation-log launch version=5.12.2 ... launchchild-started pid=...`
+/// 然后拉起子进程，`ELECTRON_RUN_AS_NODE` 对它完全无效。
+/// 真正的 Electron 通常在 `app-<版本>\`、`current\` 或版本号目录里，
+/// 判定标准是同目录下有 `resources\app.asar`（或 `resources\app`）。
+fn nested_electron_candidates(root: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if depth > 3 || out.len() >= 8 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                walk(&path, depth + 1, out);
+            } else if kind.is_file() {
+                let is_exe = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("exe"))
+                    .unwrap_or(false);
+                // 只认客户端自己的可执行文件：同目录下的 RepairApp.exe /
+                // Uninstall WorkBuddy.exe 也挨着 resources，容易被误判成运行时
+                if is_exe && is_client_exe(&path) && looks_like_electron_app(&path) {
+                    out.push(path);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    walk(root, 0, &mut out);
+    // 深目录里的运行时优先：根目录那个通常是激活器
+    out.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    out
+}
+
 /// 诊断用：逐个候选跑一遍，报告每个位置的结果（**不输出密钥本身**）。
 ///
 /// 别的电脑上报「找不到 JSON」时，让用户跑 `hub secret` 把这段贴回来，
 /// 就能分清是「exe 找错」还是「客户端不认 Node 模式」。
+/// 从激活器日志里抠出子进程 PID（`... launchchild-started pid=28004 ...`）。
+fn child_pid_from_log(text: &str) -> Option<u32> {
+    let marker = "launchchild-started pid=";
+    let idx = text.find(marker)?;
+    let digits: String = text[idx + marker.len()..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+/// 查某个 PID 的可执行文件路径（进程已退出时返回 None）。
+fn pid_to_path(pid: u32) -> Option<PathBuf> {
+    let script = format!("(Get-Process -Id {pid} -ErrorAction SilentlyContinue).Path");
+    let out = proc::hidden("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(text);
+    path.is_file().then_some(path)
+}
+
 pub fn probe_report() -> String {
-    let exe = find_exe();
+    probe_report_for(None)
+}
+
+/// 同 [`probe_report`]，但可以指定要试的可执行文件（`hub secret --exe <path>`）。
+pub fn probe_report_for(exe_override: Option<&Path>) -> String {
+    let exe = exe_override
+        .map(|p| p.to_path_buf())
+        .filter(|p| p.is_file())
+        .or_else(find_exe);
     let mut lines: Vec<String> = Vec::new();
     match &exe {
         Some(p) => {
@@ -682,6 +822,21 @@ pub fn probe_report() -> String {
         None => lines.push("没找到 WorkBuddy.exe".to_string()),
     }
     let primary = exe.clone().unwrap_or_default();
+    // 5.12+ 的安装目录里，真正的 Electron 在版本子目录里；把它们列出来，
+    // 用户一眼能看出该用哪个路径覆盖 WORKBUDDY_ELECTRON_BIN。
+    if let Some(dir) = primary.parent() {
+        let nested = nested_electron_candidates(dir);
+        let text = if nested.is_empty() {
+            "未找到（目录里没有带 resources/app.asar 的 exe）".to_string()
+        } else {
+            nested
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join("，")
+        };
+        lines.push(format!("安装目录里的 Electron 运行时：{text}"));
+    }
     let candidates = probe_candidates(&primary);
     if candidates.is_empty() {
         lines.push("没有可试的候选".to_string());
@@ -936,6 +1091,14 @@ mod tests {
             Some(PathBuf::from("C:\\Apps\\WorkBuddy\\WorkBuddy.exe"))
         );
         assert!(parse_install_line("").is_none());
+    }
+
+    #[test]
+    fn parses_child_pid_from_activation_log() {
+        let log = "activation-log launch version=5.12.2 pendingRevision=0 \
+                   activation-log launchchild-started pid=28004";
+        assert_eq!(child_pid_from_log(log), Some(28004));
+        assert_eq!(child_pid_from_log("no child here"), None);
     }
 
     #[test]

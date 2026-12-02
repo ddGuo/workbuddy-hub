@@ -32,7 +32,7 @@ fn main() -> Result<()> {
     match cmd {
         "probe" => cmd_probe(),
         "quit-client" => cmd_quit_client(&args[1..]),
-        "secret" => cmd_secret(),
+        "secret" => cmd_secret(&args[1..]),
         "accounts" => cmd_accounts(),
         "tasks" => cmd_tasks(&args[1..]),
         "verify" => cmd_verify(),
@@ -63,7 +63,7 @@ fn print_help() {
     println!("用法：hub <命令>");
     println!();
     println!("  probe      探测客户端位置、凭据文件、数据目录");
-    println!("  secret     逐个候选试探 at-rest 密钥，报告每处的结果（不打印密钥）");
+    println!("  secret     逐个候选试探 at-rest 密钥（可加 --exe <path> 指定客户端），不打印密钥");
     println!("  accounts   列出账号库（含任务数、凭据到期）");
     println!("  tasks      列出所有账号的任务（可加 --uid <前缀> 过滤）");
     println!("  verify     用 at-rest 密钥逐个解密账号凭据，验证可用性");
@@ -155,9 +155,18 @@ fn cmd_probe() -> Result<()> {
     Ok(())
 }
 
-fn cmd_secret() -> Result<()> {
+fn cmd_secret(args: &[String]) -> Result<()> {
     println!("== at-rest 密钥探测 ==");
-    for line in client_compat::probe_report().lines() {
+    // hub secret --exe <path>：指定要试的客户端可执行文件
+    let exe = args
+        .iter()
+        .position(|a| a == "--exe")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from);
+    if let Some(p) = &exe {
+        println!("  指定 exe   : {}", p.display());
+    }
+    for line in client_compat::probe_report_for(exe.as_deref()).lines() {
         println!("  {line}");
     }
     println!();

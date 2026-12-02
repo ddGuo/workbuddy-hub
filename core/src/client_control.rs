@@ -55,14 +55,15 @@ fn wait_until(mut probe: impl FnMut() -> bool, timeout: Duration) -> bool {
 pub fn pids() -> Vec<u32> {
     #[cfg(target_os = "windows")]
     {
-        let filter = format!("IMAGENAME eq {IMAGE}");
+        // 不按 IMAGENAME 过滤：5.12+ 的客户端外壳可能拉起别的镜像名
+        // （`WorkBuddyApp.exe` 之类），按名字精确匹配会漏掉。
         let Ok(out) = proc::hidden("tasklist")
-            .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+            .args(["/FO", "CSV", "/NH"])
             .output()
         else {
             return Vec::new();
         };
-        parse_tasklist_csv(&out.stdout)
+        parse_tasklist_csv(&out.stdout, std::process::id())
     }
 
     #[cfg(target_os = "macos")]
@@ -85,12 +86,25 @@ pub fn pids() -> Vec<u32> {
     }
 }
 
+/// 进程名像不像客户端本体（含渲染进程）。
+///
+/// 排除 hub 自己（`workbuddy-hub.exe`）、安装包（`WorkBuddy.Hub_x.y.z_x64-setup.exe`）
+/// 和卸载器，避免切号时把它们一起杀掉。
+#[cfg(target_os = "windows")]
+fn is_client_image(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("workbuddy")
+        && !lower.contains("hub")
+        && !lower.contains("setup")
+        && !lower.contains("unins")
+}
+
 /// 解析 `tasklist /FO CSV /NH` 的输出。
 ///
 /// 一行形如 `"WorkBuddy.exe","11268","Console","1","120,000 K"`；
 /// 没有匹配时是本地化的「信息: 没有运行的任务…」，不以引号开头，直接忽略。
 #[cfg(target_os = "windows")]
-fn parse_tasklist_csv(bytes: &[u8]) -> Vec<u32> {
+fn parse_tasklist_csv(bytes: &[u8], self_pid: u32) -> Vec<u32> {
     String::from_utf8_lossy(bytes)
         .lines()
         .filter_map(|line| {
@@ -100,10 +114,14 @@ fn parse_tasklist_csv(bytes: &[u8]) -> Vec<u32> {
             }
             let cols: Vec<&str> = line.split("\",\"").collect();
             let name = cols.first()?.trim_matches('"');
-            if !name.eq_ignore_ascii_case(IMAGE) {
+            if !is_client_image(name) {
                 return None;
             }
-            cols.get(1)?.trim_matches('"').trim().parse::<u32>().ok()
+            let pid = cols.get(1)?.trim_matches('"').trim().parse::<u32>().ok()?;
+            if pid == self_pid {
+                return None;
+            }
+            Some(pid)
         })
         .collect()
 }
@@ -253,20 +271,32 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn parses_tasklist_pids() {
+    fn parses_client_pids() {
         let out = br#"
 "WorkBuddy.exe","11268","Console","1","120,000 K"
-"WorkBuddy.exe","37292","Console","1","88,000 K"
+"WorkBuddyApp.exe","37292","Console","1","88,000 K"
+"chrome.exe","4242","Console","1","50,000 K"
 "#;
-        assert_eq!(parse_tasklist_csv(out), vec![11268, 37292]);
+        assert_eq!(parse_tasklist_csv(out, 999), vec![11268, 37292]);
     }
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn ignores_no_match_and_other_images() {
+    fn excludes_hub_self_and_installer() {
+        let out = br#"
+"workbuddy-hub.exe","17688","Console","1","20,000 K"
+"WorkBuddy.Hub_0.1.20_x64-setup.exe","900","Console","1","9,000 K"
+"Uninstall WorkBuddy.exe","901","Console","1","8,000 K"
+"WorkBuddy.exe","11268","Console","1","120,000 K"
+"#;
+        assert_eq!(parse_tasklist_csv(out, 11268), Vec::<u32>::new());
+        assert_eq!(parse_tasklist_csv(out, 1), vec![11268]);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn ignores_no_match_text() {
         let localized = "信息: 没有运行的任务匹配指定标准。".as_bytes();
-        assert!(parse_tasklist_csv(localized).is_empty());
-        let other = br#""WorkBuddyHelper.exe","1","Console","1","10 K""#;
-        assert!(parse_tasklist_csv(other).is_empty());
+        assert!(parse_tasklist_csv(localized, 1).is_empty());
     }
 }

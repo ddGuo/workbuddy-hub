@@ -415,6 +415,15 @@ hub 会在切换前先校验：**访问令牌还没到期却返回 401**（说�
 更新程序重新拉起」（PID 全换一批）。若是权限问题（客户端以管理员启动），
 提示会明确写成「拒绝访问」，此时用管理员身份运行 hub。
 
+**客户端 5.12+ 提示「读不到客户端密钥 · 客户端输出里找不到 JSON」，输出里是 `activation-log launch … launchchild-started pid=…`。**
+5.12 起客户端外面套了一层「激活器」：根目录的 `WorkBuddy.exe` 只负责启动子进程，
+`ELECTRON_RUN_AS_NODE` 对它是无效的，所以拿不到密钥。0.1.21 起：
+- 会扫安装目录（最多三层）里真正带 `resources/app.asar` 的 `WorkBuddy*.exe`，
+  优先用那个跑脚本；
+- 扫不到时解析激活器日志里的 `launchchild-started pid=…`，顺着子进程取路径再试一次；
+- 兜底仍然失败时，用 `hub secret --exe <路径>` 试一次（不打印密钥），
+  确认哪个 exe 能用后，设 `WORKBUDDY_ELECTRON_BIN` 指向它。
+
 **客户端更新后提示「客户端输出里找不到 JSON」。**
 新版客户端 `loggerGet()` 可能返回对象而不是字符串，旧代码用 `String(...)` 会得到
 `[object Object]`。0.1.11 改为：字符串原样输出、其它类型 `JSON.stringify`；解析端也兼容
