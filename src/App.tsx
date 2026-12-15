@@ -147,6 +147,11 @@ function avatarStyle(uid: string) {
   };
 }
 
+/** 归集把 sessions.user_id 改成了当前账号；展示时按 ownership 里保存的原始归属分组。 */
+function ownerUidOf(ownership: Ownership | null, task: TaskRow): string {
+  return ownership?.sessions?.[task.id] ?? task.uid;
+}
+
 export default function App() {
   const [tasks, setTasks] = useState<TaskRow[]>([]);
   const [accounts, setAccounts] = useState<AccountSummary[]>([]);
@@ -547,25 +552,28 @@ export default function App() {
     for (const a of accounts) {
       m.set(a.uid, {
         ...a,
-        taskCount: tasks.filter((t) => t.uid === a.uid).length,
+        taskCount: tasks.filter((t) => ownerUidOf(ownership, t) === a.uid).length,
         isCurrent: a.uid === current,
       });
     }
     return m;
-  }, [accounts, tasks, current]);
+  }, [accounts, tasks, current, ownership]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return tasks.filter((t) => {
       if (statusFilter !== 'all' && t.status !== statusFilter) return false;
       if (!q) return true;
+      const owner = ownerUidOf(ownership, t);
       return (
         t.title.toLowerCase().includes(q) ||
         t.cwd.toLowerCase().includes(q) ||
-        t.short_uid.includes(q)
+        t.short_uid.includes(q) ||
+        owner.toLowerCase().includes(q) ||
+        labelOf(owner).toLowerCase().includes(q)
       );
     });
-  }, [tasks, query, statusFilter]);
+  }, [tasks, query, statusFilter, ownership, profiles]);
 
   const grouped = useMemo(() => {
     if (groupBy === 'time') {
@@ -581,14 +589,15 @@ export default function App() {
     }
     const byUid = new Map<string, TaskRow[]>();
     for (const t of filtered) {
-      const list = byUid.get(t.uid) ?? [];
+      const owner = ownerUidOf(ownership, t);
+      const list = byUid.get(owner) ?? [];
       list.push(t);
-      byUid.set(t.uid, list);
+      byUid.set(owner, list);
     }
     return [...byUid.entries()]
       .map(([uid, rows]) => ({ key: uid, rows }))
       .sort((a, b) => b.rows.length - a.rows.length);
-  }, [filtered, groupBy]);
+  }, [filtered, groupBy, ownership]);
 
   const statusCounts = useMemo(() => {
     const m: Record<string, number> = {};
@@ -1484,6 +1493,7 @@ export default function App() {
               <div className="seg">
                 <button
                   className={groupBy === 'account' ? 'on' : ''}
+                  title="按原始归属账号分组（任务归集后仍保留）"
                   onClick={() => setGroupBy('account')}
                 >
                   按账号
@@ -1565,9 +1575,9 @@ export default function App() {
               return (
                 <section className="group" key={g.key}>
                   <div className="group-head">
-                    {groupBy === 'account' && acc && (
-                      <span className="avatar xs" style={avatarStyle(acc.uid)}>
-                        {acc.short_uid.slice(0, 2).toUpperCase()}
+                    {groupBy === 'account' && (
+                      <span className="avatar xs" style={avatarStyle(g.key)}>
+                        {g.key.slice(0, 2).toUpperCase()}
                       </span>
                     )}
                     <h2>{label}</h2>
@@ -1593,7 +1603,7 @@ export default function App() {
                           </span>
                         </div>
                         <div className="card-meta">
-                          <code>{labelOf(t.uid, t.short_uid)}</code>
+                          <code>{labelOf(ownerUidOf(ownership, t))}</code>
                           <span className="sep">·</span>
                           <span>{fmtTime(t.updated_at)}</span>
                           <span className="sep">·</span>
@@ -1612,7 +1622,7 @@ export default function App() {
       {detail && (
         <TaskDetail
           task={detail}
-          accountLabel={labelOf(detail.uid, detail.short_uid)}
+          accountLabel={labelOf(ownerUidOf(ownership, detail))}
           onClose={() => setDetail(null)}
           onOpenFolder={(p) => void openFolder(p)}
         />

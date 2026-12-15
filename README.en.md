@@ -38,7 +38,7 @@ Verified against 9 accounts: after unifying, the task list is complete and the c
 ## Features
 
 - **Zero-gap switching** — tasks survive the switch, conversations pick up where they left off
-- **Task overview** — cross-account list, status filters, search by title / path / account (`/` to focus), grouped by account or time
+- **Task overview** — cross-account list, status filters, search by title / path / account (`/` to focus), grouped by account or time (after unification, by original owner)
 - **Automatic account archive** — sign a new account into the client and hub saves it, no external tool needed
 - **Account identity** — masked phone numbers (`199****9283`), check-in streak and **remaining credits**
 - **Credential export / import** — export the whole account library into one password-encrypted
@@ -416,6 +416,12 @@ plaintext token vault, not to the account library: new accounts are still archiv
 key; only their check-in/credits remain unavailable until the client envelope can be decrypted. Nothing became
 unencrypted — client credentials are still `$wbEncrypted` envelopes and `tokens.json` is still AES-256-GCM;
 “key optional” only means switching copies the client envelope without decrypting it.
+
+**After switching accounts and unifying tasks, the list has only one “currently logged in” group.**
+Unification rewrites every `sessions.user_id` to the current account so the native client lists them all; grouping
+by that field would therefore collapse into one group and move all sidebar counts to the current account. Since
+0.1.30 hub groups and counts by the original ownership kept in `~/.workbuddy-hub/ownership.json`, and uses it for
+the account label on cards and account search too, so the account groups survive switching/unification.
 
 **The window is black with only a title bar.**
 Check the launch environment first: when started from a terminal that injects sandbox components,
