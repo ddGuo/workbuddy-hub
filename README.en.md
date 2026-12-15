@@ -377,7 +377,8 @@ workbuddy-hub/
 |---|---|
 | Session index | `~/.workbuddy/workbuddy.db` → `sessions` |
 | Conversation body | `~/.workbuddy/projects/<encoded cwd>/<session-id>.jsonl` |
-| Client credentials | `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info` |
+| Client credentials (5.13+) | `~/.workbuddy/auth/workbuddy-desktop.info` |
+| Client credentials (legacy) | `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info` |
 | Account library (auto-saved) | `~/.workbuddy-hub/accounts/<uid>.json` |
 | hub state | `~/.workbuddy-hub/`: `ownership.json`, `runtime.json`, `checkin.json`, `profiles.json`, `backups/` |
 
@@ -394,6 +395,16 @@ ignores `ELECTRON_RUN_AS_NODE`, so the script never runs. Since 0.1.21 hub scans
 directory (up to 3 levels) for a real `WorkBuddy*.exe` sitting next to `resources/app.asar`, falls
 back to the `launchchild-started pid=…` in the launcher log, and lets you pin one explicitly with
 `hub secret --exe <path>` or `WORKBUDDY_ELECTRON_BIN`.
+
+**After updating to WorkBuddy 5.13.1, a newly logged-in account is not added to hub, and switching accounts does not sync conversation history.**
+WorkBuddy 5.13 moved its credentials from `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info`
+to `~/.workbuddy/auth/workbuddy-desktop.info` (next to the `.migrated` marker); the old file stays on disk but is no
+longer updated. Since 0.1.28 hub reads the new path first (and does not fall back once a `.migrated` / `.logged-out`
+marker exists; only pre-migration clients use the legacy path), so new logins are archived automatically and account
+switching writes the file the client actually reads. 5.13 also
+renamed the main process to `WorkBuddy-app.exe`; hub now sends WM_CLOSE using the real image names reported by
+tasklist instead of waiting 10 seconds and force-killing. If a switch attempted before the fix left `sessions.user_id`
+on another account, restart the new hub and click “同步任务” once to reassign sessions to the current account.
 
 **The window is black with only a title bar.**
 Check the launch environment first: when started from a terminal that injects sandbox components,

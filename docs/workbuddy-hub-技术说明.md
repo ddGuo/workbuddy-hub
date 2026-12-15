@@ -226,7 +226,8 @@ POST {endpoint}/v2/billing/meter/daily-checkin
 | 会话索引 | `~/.workbuddy/workbuddy.db` → `sessions` 表（`user_id` 为过滤键） |
 | 会话正文 | `~/.workbuddy/projects/<编码后的 cwd>/<session-id>.jsonl` |
 | 附件 | `~/.workbuddy/blobs/` |
-| 凭据 | `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info` |
+| 凭据（5.13+） | `~/.workbuddy/auth/workbuddy-desktop.info`（5.13 起从旧路径迁移，旧文件不再更新） |
+| 凭据（旧版） | `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info` |
 | 主密钥槽 | `~/.workbuddy/keyblob` |
 | 账号库（hub 自己的） | `~/.workbuddy-hub/accounts/<uid>.json` |
 | hub 自己的状态 | `~/.workbuddy-hub/`（归属表、冷却表、签到记录、备份） |

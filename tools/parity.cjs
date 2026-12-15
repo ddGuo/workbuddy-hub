@@ -10,8 +10,12 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const os = require('os');
 
 function authPath() {
+  const dataRoot = process.env.WORKBUDDY_DATA_ROOT || path.join(os.homedir(), '.workbuddy');
+  const migrated = path.join(dataRoot, 'auth', 'workbuddy-desktop.info');
+  if (fs.existsSync(migrated)) return migrated;
   const roots = [process.env.LOCALAPPDATA, process.env.APPDATA].filter(Boolean);
   for (const r of roots) {
     const p = path.join(r, 'CodeBuddyExtension', 'Data', 'Public', 'auth', 'workbuddy-desktop.info');

@@ -12,7 +12,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const AUTH_SUBPATH: &str = "CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info";
+/// 旧版客户端（5.12 及以前）的凭据路径，相对 `%LOCALAPPDATA%` / Application Support。
+const LEGACY_AUTH_SUBPATH: &str = "CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info";
+/// 5.13 起客户端把凭据迁进数据根目录：`~/.workbuddy/auth/workbuddy-desktop.info`。
+/// 迁移后客户端只写新路径，旧路径会停在迁移前登录的账号上，不能再优先读它。
+const AUTH_REL_PATH: &str = "auth/workbuddy-desktop.info";
 
 /// 用来取出 at-rest 密钥的脚本。输出是 JSON，其中含 `atRestSecretKey`。
 ///
@@ -357,8 +361,8 @@ fn running_process_path() -> Option<PathBuf> {
     None
 }
 
-/// 凭据文件路径（Windows：Local 优先，Roaming 兜底）。
-pub fn auth_file() -> Option<PathBuf> {
+/// 旧版凭据文件的候选路径（Windows：Local 优先，Roaming 兜底）。
+fn legacy_auth_files() -> Vec<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         let mut roots = Vec::new();
@@ -370,24 +374,64 @@ pub fn auth_file() -> Option<PathBuf> {
         }
         return roots
             .into_iter()
-            .map(|r| r.join(AUTH_SUBPATH))
-            .find(|p| p.is_file());
+            .map(|r| r.join(LEGACY_AUTH_SUBPATH))
+            .collect();
     }
 
     #[cfg(target_os = "macos")]
     {
-        let home = std::env::var("HOME").ok()?;
-        let candidates = [
+        let Ok(home) = std::env::var("HOME") else {
+            return Vec::new();
+        };
+        return vec![
             PathBuf::from(&home)
                 .join("Library/Application Support")
-                .join(AUTH_SUBPATH),
-            PathBuf::from(&home).join(".config").join(AUTH_SUBPATH),
+                .join(LEGACY_AUTH_SUBPATH),
+            PathBuf::from(&home)
+                .join(".config")
+                .join(LEGACY_AUTH_SUBPATH),
         ];
-        return candidates.into_iter().find(|p| p.is_file());
     }
 
     #[allow(unreachable_code)]
-    None
+    Vec::new()
+}
+
+/// 凭据文件路径。
+///
+/// 5.13+ 的 `~/.workbuddy/auth/workbuddy-desktop.info` 永远排在旧路径前面：
+/// 迁移只复制一份，旧的 `CodeBuddyExtension/.../workbuddy-desktop.info` 还会留在
+/// 磁盘上但不再更新。若把它当作有效凭据，hub 会一直看到迁移前的账号——新登录的
+/// 账号不会自动存档，切号也会写到一个客户端已经不读的文件里。
+/// 新版路径不存在、且没出现过迁移标记时再回退旧版，兼容 5.12 及以前。
+pub fn auth_file() -> Option<PathBuf> {
+    auth_file_from(data_root().ok(), legacy_auth_files())
+}
+
+/// 从新版与旧版候选中挑实际存在的凭据文件；新版候选始终在前。
+/// 抽出来是为了能在不改进程级环境变量的情况下测试优先级。
+fn auth_file_from(data_root: Option<PathBuf>, legacy: Vec<PathBuf>) -> Option<PathBuf> {
+    if let Some(root) = data_root {
+        let new_path = root.join(AUTH_REL_PATH);
+        if new_path.is_file() {
+            return Some(new_path);
+        }
+        // 客户端自己也是这么判的：只要 `.migrated` 或 `.logged-out` 存在，
+        // 新路径就是唯一权威。此时新凭据文件不在只可能是退出登录了——
+        // 绝不能再回退去读迁移前留下的旧文件，否则会把旧账号当成还登着。
+        if auth_sidecar(&new_path, ".migrated").is_file()
+            || auth_sidecar(&new_path, ".logged-out").is_file()
+        {
+            return None;
+        }
+    }
+    legacy.into_iter().find(|p| p.is_file())
+}
+
+fn auth_sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 /// 数据根目录（`~/.workbuddy`）。
@@ -1278,6 +1322,44 @@ mod tests {
         std::fs::write(dir.join("resources/app.asar"), b"asar").unwrap();
         assert!(looks_like_electron_app(&exe));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefers_migrated_auth_over_stale_legacy() {
+        // 5.13.1 迁移后新旧文件并存：旧文件停在迁移前的账号上，必须读新路径。
+        let root = std::env::temp_dir().join(format!("hub-auth-path-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let new_path = root.join(AUTH_REL_PATH);
+        let legacy = root.join("legacy").join("workbuddy-desktop.info");
+        std::fs::create_dir_all(new_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&new_path, r#"{"account":{"uid":"new"}}"#).unwrap();
+        std::fs::write(&legacy, r#"{"account":{"uid":"old"}}"#).unwrap();
+
+        assert_eq!(
+            auth_file_from(Some(root.clone()), vec![legacy.clone()]),
+            Some(new_path.clone()),
+            "新旧并存时必须优先 5.13+ 的 ~/.workbuddy/auth 凭据"
+        );
+
+        // 新版路径不存在时仍兼容旧客户端。
+        std::fs::remove_file(&new_path).unwrap();
+        assert_eq!(
+            auth_file_from(Some(root.clone()), vec![legacy.clone()]),
+            Some(legacy.clone())
+        );
+
+        // 已经迁移过的客户端退出登录后新文件会消失，只剩 `.logged-out`；
+        // `.migrated` 标记也一直在。不能回退读迁移前的旧文件，把旧账号当成还登着。
+        std::fs::write(auth_sidecar(&new_path, ".migrated"), "{}").unwrap();
+        assert_eq!(
+            auth_file_from(Some(root.clone()), vec![legacy.clone()]),
+            None
+        );
+        std::fs::remove_file(auth_sidecar(&new_path, ".migrated")).unwrap();
+        std::fs::write(auth_sidecar(&new_path, ".logged-out"), "{}").unwrap();
+        assert_eq!(auth_file_from(Some(root.clone()), vec![legacy.clone()]), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(windows)]

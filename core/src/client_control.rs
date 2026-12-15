@@ -32,7 +32,9 @@ const FORCE_ROUNDS: usize = 3;
 /// 等客户端启动的时间。主窗口通常 3–6 秒出现。
 pub const START_TIMEOUT: Duration = Duration::from_secs(12);
 
-/// 客户端主程序名。渲染进程、GPU 进程也用这个名字。
+/// 旧版客户端主程序名。渲染进程、GPU 进程也用这个名字。
+/// 5.13 起改成 `WorkBuddy-app.exe`，所以退出时按 tasklist 里的实际镜像名发，
+/// 这个常量只作拿不到 tasklist 时的兜底。
 #[cfg(target_os = "windows")]
 const IMAGE: &str = "WorkBuddy.exe";
 
@@ -104,7 +106,7 @@ fn is_client_image(name: &str) -> bool {
 /// 一行形如 `"WorkBuddy.exe","11268","Console","1","120,000 K"`；
 /// 没有匹配时是本地化的「信息: 没有运行的任务…」，不以引号开头，直接忽略。
 #[cfg(target_os = "windows")]
-fn parse_tasklist_csv(bytes: &[u8], self_pid: u32) -> Vec<u32> {
+fn parse_client_processes(bytes: &[u8], self_pid: u32) -> Vec<(String, u32)> {
     String::from_utf8_lossy(bytes)
         .lines()
         .filter_map(|line| {
@@ -121,9 +123,50 @@ fn parse_tasklist_csv(bytes: &[u8], self_pid: u32) -> Vec<u32> {
             if pid == self_pid {
                 return None;
             }
-            Some(pid)
+            Some((name.to_string(), pid))
         })
         .collect()
+}
+
+#[cfg(target_os = "windows")]
+fn parse_tasklist_csv(bytes: &[u8], self_pid: u32) -> Vec<u32> {
+    parse_client_processes(bytes, self_pid)
+        .into_iter()
+        .map(|(_, pid)| pid)
+        .collect()
+}
+
+/// 从 tasklist CSV 里取出客户端实际使用的镜像名（去重）。
+#[cfg(target_os = "windows")]
+fn client_image_names_from(bytes: &[u8], self_pid: u32) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (name, _) in parse_client_processes(bytes, self_pid) {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// 当前客户端进程的镜像名。
+///
+/// `taskkill /IM` 只认镜像名，不认 PID 通配；5.13 的 `WorkBuddy-app.exe`
+/// 用旧常量 `WorkBuddy.exe` 发 WM_CLOSE 会匹配不到任何进程，只能等 10 秒
+/// 超时后硬杀。这里因此按 tasklist 里的实际名字发。
+#[cfg(target_os = "windows")]
+fn client_image_names() -> Vec<String> {
+    let Ok(out) = proc::hidden("tasklist")
+        .args(["/FO", "CSV", "/NH"])
+        .output()
+    else {
+        return vec![IMAGE.to_string()];
+    };
+    let names = client_image_names_from(&out.stdout, std::process::id());
+    if names.is_empty() {
+        vec![IMAGE.to_string()]
+    } else {
+        names
+    }
 }
 
 /// 客户端是否在运行。
@@ -137,7 +180,11 @@ fn request_quit() {
     {
         // 不带 /F：发 WM_CLOSE，让 Electron 走正常退出流程。
         // 不带 /T：子进程没有窗口，带 /T 只会刷一堆「只能强制终止」的报错。
-        let _ = proc::run_hidden("taskkill", &["/IM", IMAGE]);
+        // 5.13+ 的镜像名是 WorkBuddy-app.exe（以及 workbuddy-cu.exe），
+        // 按 tasklist 里的实际名字逐个发，不能只发旧名 WorkBuddy.exe。
+        for name in client_image_names() {
+            let _ = proc::hidden("taskkill").args(["/IM", &name]).output();
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -168,7 +215,11 @@ fn force_kill(pids: &[u32]) -> Option<String> {
             }
         }
         // 兜底扫一遍：万一上面某个 PID 结束时又派生了一个子进程
-        let _ = proc::run_hidden("taskkill", &["/F", "/IM", IMAGE, "/T"]);
+        for name in client_image_names() {
+            let _ = proc::hidden("taskkill")
+                .args(["/F", "/IM", &name, "/T"])
+                .output();
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -278,6 +329,25 @@ mod tests {
 "chrome.exe","4242","Console","1","50,000 K"
 "#;
         assert_eq!(parse_tasklist_csv(out, 999), vec![11268, 37292]);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn quit_uses_actual_client_image_names() {
+        // 5.13.1：主进程早已不叫 WorkBuddy.exe，不能拿旧常量给 taskkill /IM。
+        let out = br#"
+"workbuddy-hub.exe","44560","Console","1","32,156 K"
+"WorkBuddy-app.exe","18632","Console","1","256,460 K"
+"WorkBuddy-app.exe","5796","Console","1","129,304 K"
+"workbuddy-cu.exe","37376","Console","1","12,600 K"
+"#;
+        assert_eq!(
+            client_image_names_from(out, 44560),
+            vec![
+                "WorkBuddy-app.exe".to_string(),
+                "workbuddy-cu.exe".to_string()
+            ]
+        );
     }
 
     #[cfg(target_os = "windows")]
