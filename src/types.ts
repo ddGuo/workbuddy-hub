@@ -51,9 +51,13 @@ export interface UnifyPlan {
   target_uid: string;
   target_short: string;
   total_sessions: number;
+  total_spaces: number;
   to_update: number;
+  /** 需要改归属的客户端「分组」（spaces）数 */
+  spaces_to_update: number;
   already_target: number;
   new_records: number;
+  new_space_records: number;
   known_records: number;
   by_account: [string, number][];
   warnings: string[];
@@ -65,12 +69,16 @@ export interface UnifyReport {
   updated_rows: number;
   recorded: number;
   total_sessions: number;
+  updated_space_rows: number;
+  recorded_spaces: number;
 }
 
 export interface Ownership {
   version: number;
   unified_to: string | null;
   sessions: Record<string, string>;
+  /** space_id -> 原始 uid（5.13+ 客户端左侧「分组」） */
+  spaces?: Record<string, string>;
   updated_at: number;
 }
 

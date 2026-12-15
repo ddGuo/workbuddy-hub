@@ -897,6 +897,7 @@ fn cmd_unify(args: &[String]) -> Result<()> {
             None => println!("  当前归集到 : （未归集）"),
         }
         println!("  归属记录数 : {}", o.sessions.len());
+        println!("  分组记录数 : {}", o.spaces.len());
         if o.updated_at > 0 {
             println!("  最近更新   : {}", format_ts(o.updated_at));
         }
@@ -905,7 +906,7 @@ fn cmd_unify(args: &[String]) -> Result<()> {
 
     if args.iter().any(|a| a == "--rollback") {
         let n = task_unify::rollback(&db, &ownership_path, &backup_dir)?;
-        println!("已恢复 {n} 条记录的原始归属。重启客户端后生效。");
+        println!("已恢复 {n} 条会话的原始归属（分组记录一并恢复）。重启客户端后生效。");
         return Ok(());
     }
 
@@ -941,7 +942,9 @@ fn cmd_unify(args: &[String]) -> Result<()> {
     println!("== 归集计划 ==");
     println!("  目标账号 : {}", plan.target_short);
     println!("  会话总数 : {}", plan.total_sessions);
+    println!("  分组总数 : {}", plan.total_spaces);
     println!("  需改归属 : {} 条", plan.to_update);
+    println!("  需改分组 : {} 个", plan.spaces_to_update);
     println!("  已在名下 : {} 条", plan.already_target);
     println!(
         "  归属表   : 已有 {} 条记录，本次新增 {} 条",
@@ -965,7 +968,13 @@ fn cmd_unify(args: &[String]) -> Result<()> {
         println!("演练完成，未改动数据库。");
         println!("真实执行请加 --force。重启客户端后，所有任务会出现在当前账号的列表里。");
     } else {
-        println!("已归集 {} 条会话，新增 {} 条原始归属记录。", report.updated_rows, report.recorded);
+        println!(
+            "已归集 {} 条会话、{} 个分组，新增 {} 条会话归属记录、{} 条分组归属记录。",
+            report.updated_rows,
+            report.updated_space_rows,
+            report.recorded,
+            report.recorded_spaces
+        );
         if let Some(b) = &report.backup_path {
             println!("快照：{b}");
         }

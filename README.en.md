@@ -30,7 +30,7 @@ Switching accounts is usually about "keep working, just on another account's quo
 
 - The client's **native task list** shows every task — you don't live inside a separate tool
 - Open any of them and it is the same conversation: messages, tool calls, file snapshots, all there
-- The conversation body (jsonl) is **never touched**; only `sessions.user_id` in the database changes
+- The conversation body (jsonl) is **never touched**; only ownership fields change (`sessions.user_id`, plus `spaces.user_id` for 5.13+ sidebar groups)
 - The original ownership is archived, so `hub unify --rollback` restores it at any time
 
 Verified against 9 accounts: after unifying, the task list is complete and the context is continuous.
@@ -46,7 +46,7 @@ Verified against 9 accounts: after unifying, the task list is complete and the c
   re-wrapped with the local at-rest key. The file contains encrypted plaintext tokens:
   **lose the password and it cannot be recovered**, so do not send it over public channels.
 - **One-click switch** — backup credentials and database → atomic write → unify → restart, automatic rollback on failure
-- **Task unification** — rewrites `sessions.user_id` so the native list shows everything; original ownership archived
+- **Task unification** — rewrites `sessions.user_id` and 5.13+ `spaces.user_id` so the native list shows all tasks and their groups; original ownership archived
 - **Rate-limit detection** — reads the raw 429 text, determines scope (single model vs. account quota) and reset time
 - **Task detail** — full conversation in a drawer; tool calls collapse to one line
 - **Daily check-in** — automatic across accounts, with streak days and failure reasons
@@ -128,7 +128,7 @@ Four steps, in this order:
 1. **Quit the client** (`taskkill` without `/F`, so it goes through WM_CLOSE and exits cleanly)
 2. **Write credentials** — re-wrap the target account's token with the client's own at-rest key
    (AES-256-GCM) and write atomically
-3. **Unify tasks** — point `sessions.user_id` at the target account
+3. **Unify tasks** — point `sessions.user_id` and group `spaces.user_id` at the target account
 4. **Start the client** and wait until the process really exists
 
 Both the credential file and the database are backed up first, and any failure rolls back. The
@@ -138,6 +138,10 @@ client holds a single-instance lock (`app/lockfile`), so a hot switch is not pos
 
 The client filters the task list purely by `sessions.user_id`. Point every account's sessions at
 one uid and the native list shows them all. Measured preconditions:
+Since 5.13.1 the client's sidebar 「分组」 lives in the `spaces` table and its lookup requires
+`spaces.user_id = sessions.user_id`, so unification also rewrites `spaces.user_id` and records the
+original owners in the `spaces` section of `ownership.json` (rollback restores both; older clients
+without the table are skipped). Measured preconditions:
 
 - All 18 sessions are `transport='local'` — nothing is uploaded, so a rewrite is not overwritten
 - No triggers, no views, no foreign keys reference `sessions`
@@ -151,10 +155,10 @@ hub unify --rollback      # restore from the ownership table
 ```
 
 Unification is idempotent: original uids are recorded only for sessions not yet in the ownership
-table, so repeated runs do not pollute it. Soft-deleted sessions are included — otherwise a
+table (and separately for spaces), so repeated runs do not pollute it. Soft-deleted sessions are included — otherwise a
 deleted task pops back after switching.
 
-Only `sessions.user_id` changes; **the conversation body is untouched**, which is why context and
+Only the ownership fields change; **the conversation body is untouched**, which is why context and
 tool-call history survive the switch.
 
 ### Rate-limit detection
@@ -422,6 +426,14 @@ Unification rewrites every `sessions.user_id` to the current account so the nati
 by that field would therefore collapse into one group and move all sidebar counts to the current account. Since
 0.1.30 hub groups and counts by the original ownership kept in `~/.workbuddy-hub/ownership.json`, and uses it for
 the account label on cards and account search too, so the account groups survive switching/unification.
+
+**After switching, the WorkBuddy client's left sidebar has no groups and the 分组 picker is empty.**
+5.13 stores sidebar groups in `spaces`, and its per-session group lookup joins on
+`spaces.user_id = sessions.user_id`. Before 0.1.31 unification only rewrote `sessions.user_id`, so the
+joined groups vanished while the tasks remained (0.1.30's original-owner grouping is hub's own UI,
+not the client). Since 0.1.31 `spaces.user_id` is rewritten in the same transaction, its original
+ownership is kept in `ownership.json` and restored on rollback. On an already-unified database,
+upgrade to 0.1.31 and click “同步任务” once (or switch once) to bring the groups back.
 
 **The window is black with only a title bar.**
 Check the launch environment first: when started from a terminal that injects sandbox components,

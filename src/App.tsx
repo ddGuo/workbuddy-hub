@@ -943,7 +943,9 @@ export default function App() {
         const r = await unifyApply(dialog.target);
         setToast({
           kind: 'ok',
-          text: `已归集 ${r.updated_rows} 条任务到 ${dialog.targetShort}，重启客户端后生效`,
+          text: `已归集 ${r.updated_rows} 条任务${
+            r.updated_space_rows > 0 ? `、${r.updated_space_rows} 个分组` : ''
+          }到 ${dialog.targetShort}，重启客户端后生效`,
         });
       }
       setDialog(null);
@@ -960,7 +962,7 @@ export default function App() {
     setBusy(true);
     try {
       const n = await unifyRollback();
-      setToast({ kind: 'ok', text: `已恢复 ${n} 条任务的原始归属` });
+      setToast({ kind: 'ok', text: `已恢复 ${n} 条任务的原始归属（分组一并恢复）` });
       await load();
     } catch (e) {
       setToast({ kind: 'err', text: e instanceof Error ? e.message : String(e) });
@@ -1379,6 +1381,9 @@ export default function App() {
                 <p>
                   目标 {ownership.unified_to.slice(0, 8)} · {Object.keys(ownership.sessions).length}{' '}
                   条记录
+                  {ownership.spaces && Object.keys(ownership.spaces).length > 0
+                    ? ` · ${Object.keys(ownership.spaces).length} 个分组`
+                    : ''}
                 </p>
                 <button className="mini wide" disabled={busy} onClick={() => void doRollback()}>
                   恢复原始归属
@@ -1875,6 +1880,12 @@ export default function App() {
                         <span>已在名下</span>
                         <b>{up.already_target} 条</b>
                       </div>
+                      {up.total_spaces > 0 && (
+                        <div className="kv">
+                          <span>归集分组</span>
+                          <b>{up.spaces_to_update} 个</b>
+                        </div>
+                      )}
                     </>
                   )}
 
@@ -1908,7 +1919,7 @@ export default function App() {
                   <div className="modal-note">
                     {dialog.kind === 'switch'
                       ? '操作会退出并重启 WorkBuddy 客户端，约 10 秒。凭据与数据库都会先备份。'
-                      : '操作只改数据库中的任务归属，不会重启客户端；重启后生效。写库前会自动快照。'}
+                      : '操作只改数据库中的任务与分组归属，不会重启客户端；重启后生效。写库前会自动快照。'}
                   </div>
                 </>
               )}

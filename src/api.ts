@@ -118,9 +118,12 @@ export async function unifyPlan(target?: string): Promise<UnifyPlan> {
       target_uid: target ?? 'db0427fd-b175-497c-85a0-c01d8f35cb13',
       target_short: (target ?? 'db0427fd').slice(0, 8),
       total_sessions: 18,
+      total_spaces: 3,
       to_update: 17,
+      spaces_to_update: 3,
       already_target: 1,
       new_records: 17,
+      new_space_records: 3,
       known_records: 0,
       by_account: [['4dba68a4', 1], ['697af213', 1], ['8bc5fd09', 15], ['db0427fd', 1]],
       warnings: [],
@@ -131,7 +134,15 @@ export async function unifyPlan(target?: string): Promise<UnifyPlan> {
 
 export async function unifyApply(target?: string): Promise<UnifyReport> {
   if (!isTauri) {
-    return { dry_run: false, backup_path: null, updated_rows: 17, recorded: 17, total_sessions: 18 };
+    return {
+      dry_run: false,
+      backup_path: null,
+      updated_rows: 17,
+      recorded: 17,
+      total_sessions: 18,
+      updated_space_rows: 3,
+      recorded_spaces: 3,
+    };
   }
   return invoke<UnifyReport>('unify_apply', { target: target ?? null });
 }
@@ -142,7 +153,7 @@ export async function unifyRollback(): Promise<number> {
 }
 
 export async function unifyStatus(): Promise<Ownership> {
-  if (!isTauri) return { version: 1, unified_to: null, sessions: {}, updated_at: 0 };
+  if (!isTauri) return { version: 1, unified_to: null, sessions: {}, spaces: {}, updated_at: 0 };
   return invoke<Ownership>('unify_status');
 }
 
