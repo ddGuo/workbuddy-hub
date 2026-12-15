@@ -753,7 +753,20 @@ pub fn is_electron_binary(exe: &Path) -> bool {
 /// 5.12 的外层激活器不是 Electron、或者客户端关掉了 RunAsNode 时，
 /// 再跑脚本只会把客户端窗口叫到前台、拿一堆日志回来。后台线程据此直接跳过。
 pub fn can_probe_secret(exe: &Path) -> bool {
-    is_electron_binary(exe) && run_as_node_disabled(exe) != Some(true)
+    if is_electron_binary(exe) {
+        return run_as_node_disabled(exe) != Some(true);
+    }
+    // 5.13.1 起自动升级会把原本指向 Electron 本体的 `client_exe` 变成外层激活器
+    // （根目录 WorkBuddy.exe）。真正的 Electron 在同级 versions/<版本>/WorkBuddy-app.exe，
+    // at_rest_secret 本来会去候选里找它，但这里若只看传入的激活器就会误判「没有密钥」。
+    // 沿着安装目录找真正的 Electron 再判断（at_rest_secret 走的是同一套候选）。
+    exe.parent()
+        .map(|dir| {
+            nested_electron_candidates(dir)
+                .into_iter()
+                .any(|p| run_as_node_disabled(&p) != Some(true))
+        })
+        .unwrap_or(false)
 }
 
 /// 客户端是否**明确**关掉了 RunAsNode。`None` 表示没找到 fuse 信息（不是 Electron）。
@@ -1322,6 +1335,40 @@ mod tests {
         std::fs::write(dir.join("resources/app.asar"), b"asar").unwrap();
         assert!(looks_like_electron_app(&exe));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_gate_follows_launcher_to_nested_electron() {
+        // 5.13.1：自动升级后 config 里的 WorkBuddy.exe 变成激活器（非 Electron），
+        // 但真正的 Electron 在 versions/<版本>/WorkBuddy-app.exe。
+        let base = std::env::temp_dir().join(format!("hub-probe-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let good = base.join("good");
+        let launcher = good.join("WorkBuddy.exe");
+        let nested = good.join("versions/5.13.1/WorkBuddy-app.exe");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&launcher, b"activation launcher, not electron").unwrap();
+        let mut electron = FUSE_SENTINEL.to_vec();
+        electron.extend_from_slice(&[1, 1, 0x31]); // RunAsNode 开
+        std::fs::write(&nested, &electron).unwrap();
+        assert!(
+            can_probe_secret(&launcher),
+            "虽然传进来的是激活器，同级 versions 下还有能用的 Electron"
+        );
+
+        // RunAsNode 被关掉的 Electron 仍然要判 false，别把它当普通 GUI 启动。
+        let bad = base.join("bad");
+        let bad_launcher = bad.join("WorkBuddy.exe");
+        let bad_nested = bad.join("versions/5.13.1/WorkBuddy-app.exe");
+        std::fs::create_dir_all(bad_nested.parent().unwrap()).unwrap();
+        std::fs::write(&bad_launcher, b"activation launcher, not electron").unwrap();
+        let mut disabled = FUSE_SENTINEL.to_vec();
+        disabled.extend_from_slice(&[1, 1, 0x30]); // RunAsNode 关
+        std::fs::write(&bad_nested, &disabled).unwrap();
+        assert!(!can_probe_secret(&bad_launcher));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

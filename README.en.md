@@ -406,6 +406,17 @@ renamed the main process to `WorkBuddy-app.exe`; hub now sends WM_CLOSE using th
 tasklist instead of waiting 10 seconds and force-killing. If a switch attempted before the fix left `sessions.user_id`
 on another account, restart the new hub and click “同步任务” once to reassign sessions to the current account.
 
+**0.1.28 still says “客户端未提供密钥” although `secret-probe.log` reports a successful key read.**
+WorkBuddy 5.13.1 turned the previously configured Electron path into the installer-root activation shell
+`WorkBuddy.exe`. hub 0.1.28 checked only that exe in `can_probe_secret`, so it falsely reported a missing key and
+also skipped background credit refresh and auto check-in. The real Electron runtime is
+`versions\<version>\WorkBuddy-app.exe`; `at_rest_secret` could already read the key from it. 0.1.29 follows the
+launcher directory to find the real Electron before deciding. Also, “纳入” meant adding the account to hub's
+plaintext token vault, not to the account library: new accounts are still archived and switchable without the
+key; only their check-in/credits remain unavailable until the client envelope can be decrypted. Nothing became
+unencrypted — client credentials are still `$wbEncrypted` envelopes and `tokens.json` is still AES-256-GCM;
+“key optional” only means switching copies the client envelope without decrypting it.
+
 **The window is black with only a title bar.**
 Check the launch environment first: when started from a terminal that injects sandbox components,
 the WebView2 child gets a third-party DLL injected (on this machine `tsbx.dll`) and the renderer
