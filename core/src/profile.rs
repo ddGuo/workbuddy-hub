@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
+
+static PROFILE_STORE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Profile {
@@ -66,8 +69,19 @@ impl ProfileStore {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        fs::write(path, serde_json::to_string_pretty(self)?)?;
-        Ok(())
+        crate::fs_atomic::write_atomic(path, serde_json::to_string_pretty(self)?.as_bytes())
+    }
+
+    /// 进程内互斥的「读 → 改 → 写」，合并并发更新不丢字段。
+    pub fn update<T>(
+        path: &Path,
+        f: impl FnOnce(&mut ProfileStore) -> Result<T>,
+    ) -> Result<T> {
+        let _guard = PROFILE_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = Self::load(path);
+        let out = f(&mut store)?;
+        store.save(path)?;
+        Ok(out)
     }
 }
 

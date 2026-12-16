@@ -13,7 +13,6 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::Value;
 
-const REPO: &str = "ddGuo/workbuddy-hub";
 const API_LATEST: &str = "https://api.github.com/repos/ddGuo/workbuddy-hub/releases/latest";
 const WEB_LATEST: &str = "https://github.com/ddGuo/workbuddy-hub/releases/latest";
 const WEB_HOME: &str = "https://github.com/ddGuo/workbuddy-hub/releases/";

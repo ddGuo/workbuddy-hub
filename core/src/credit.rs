@@ -18,6 +18,11 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
+
+/// 所有对 `credits.json` 的「读 → 改 → 写」都在这把锁里完成，避免刷新线程与
+/// 清理旧 401 标记的线程互相覆盖。
+static CREDIT_STORE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CreditSummary {
@@ -32,6 +37,11 @@ pub struct CreditSummary {
     /// 服务端是否仍认这个账号的令牌；401 时为 false
     #[serde(default = "default_valid")]
     pub valid: bool,
+    /// `valid=false` 的原因是不是「access token 过期但 refresh token 仍有效」。
+    /// 这类账号服务端会回 401，但切回它时官方客户端能用 refresh token 续期，
+    /// 因此不能当成永久失效而禁止切换，界面应提示「访问令牌过期」。
+    #[serde(default)]
+    pub access_expired: bool,
 }
 
 fn default_valid() -> bool {
@@ -65,8 +75,19 @@ impl CreditStore {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        fs::write(path, serde_json::to_string_pretty(self)?)?;
-        Ok(())
+        crate::fs_atomic::write_atomic(path, serde_json::to_string_pretty(self)?.as_bytes())
+    }
+
+    /// 在进程内锁保护下读取并修改存储；闭包返回 `Err` 时不写盘。
+    pub fn update<T>(
+        path: &Path,
+        f: impl FnOnce(&mut CreditStore) -> Result<T>,
+    ) -> Result<T> {
+        let _guard = CREDIT_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = Self::load(path);
+        let out = f(&mut store)?;
+        store.save(path)?;
+        Ok(out)
     }
 }
 
@@ -159,6 +180,7 @@ fn parse_summary(v: &Value) -> Option<CreditSummary> {
         packages,
         updated_at: crate::now_secs(),
         valid: true,
+        access_expired: false,
     })
 }
 
@@ -195,5 +217,21 @@ mod tests {
     fn handles_empty_packages() {
         let v = serde_json::json!({ "data": { "Packages": [] } });
         assert!(parse_summary(&v).is_none());
+    }
+
+    #[test]
+    fn zero_total_credits_with_empty_packages_is_valid_zero() {
+        // 余额真的用光时 TotalCredits=0、仍有资源包：必须解析为 0 而不是 None，
+        // 否则界面会永远保留之前的余额。
+        let v = serde_json::json!({
+            "code": 0,
+            "data": { "TotalCredits": "0", "Packages": [
+                { "CycleTotalCapacity": 500, "CycleRemainCapacity": 0 }
+            ] }
+        });
+        let s = parse_summary(&v).unwrap();
+        assert_eq!(s.remaining, 0.0);
+        assert_eq!(s.total, 500.0);
+        assert_eq!(s.packages, 1);
     }
 }

@@ -86,24 +86,35 @@ impl Account {
         crate::auth_crypto::field_key_id(value)
     }
 
-    /// 取这对令牌，**优先用 hub 自己的副本**。
+    /// 取这对明文令牌。
     ///
-    /// 客户端 5.12 之后拿不到密钥，存档解不开；但只要以前在能解密的时候
-    /// 用过一次（签到 / 积分 / 导出），这里就有副本，功能可以继续跑。
-    /// 第一次解密成功时顺手把副本补上，为以后客户端升级留后路。
+    /// 顺序很重要：
+    /// 1. **能用密钥解密时，永远以账号存档为准**，解密成功就顺手把副本刷新成
+    ///    最新值。存档是客户端每次登录/刷新令牌时写入的，是最新真相；hub 的
+    ///    副本只是无密钥时的后备缓存。
+    /// 2. 密钥不可用（5.12+ 不再提供）时，才退回 hub 的加密副本；
+    ///    副本的刷新令牌也已过期则视为不可用，报错提示重新登录。
+    ///
+    /// 旧实现无条件优先副本且从不刷新：客户端刷新令牌后副本仍是旧值，
+    /// 导致签到/积分/资料/导出拿旧 access token 得 401，界面错误显示
+    /// 「登录态已失效」，切号预检也可能把账号误拦下来。
     pub fn tokens(&self, key: Option<&AtRestKey>) -> Result<(String, String)> {
-        if let Some(t) = crate::vault::get(&self.uid) {
-            return Ok((t.access_token, t.refresh_token));
+        if let Some(key) = key {
+            match self.tokens_from_archive(key) {
+                Ok(pair) => return Ok(pair),
+                Err(e) => {
+                    // 存档解不开/损坏时退回副本；没有可用副本则把真实原因带出去。
+                    return self.tokens_from_vault_only(Some(key)).map_err(|_| e);
+                }
+            }
         }
-        let Some(key) = key else {
-            bail!(
-                "账号 {} 没有令牌副本，客户端也没提供密钥：请先在能读密钥的环境用一次签到/积分，或重新登录该账号",
-                &self.uid[..self.uid.len().min(8)]
-            );
-        };
+        self.tokens_from_vault_only(key)
+    }
+
+    fn tokens_from_archive(&self, key: &AtRestKey) -> Result<(String, String)> {
         let access = self.access_token(key)?;
         let refresh = self.refresh_token(key)?;
-        let _ = crate::vault::put(crate::vault::VaultToken {
+        let fresh = crate::vault::VaultToken {
             uid: self.uid.clone(),
             domain: self.domain.clone(),
             expires_at: self.expires_at,
@@ -111,8 +122,53 @@ impl Account {
             access_token: access.clone(),
             refresh_token: refresh.clone(),
             saved_at: crate::now_secs(),
-        });
+        };
+        let _ = crate::vault::merge_fresher(&fresh);
         Ok((access, refresh))
+    }
+
+    fn tokens_from_vault_only(&self, key: Option<&AtRestKey>) -> Result<(String, String)> {
+        match crate::vault::get(&self.uid) {
+            Some(t) if crate::vault::usable(&t, crate::now_secs()) => {
+                return Ok((t.access_token, t.refresh_token));
+            }
+            Some(_) => bail!(
+                "账号 {} 的令牌副本已过期，客户端密钥当前不可用；请重新登录该账号，或在客户端可读密钥时再试",
+                &self.uid[..self.uid.len().min(8)]
+            ),
+            None => {
+                let hint = if key.is_some() {
+                    "账号存档里的令牌无法解密，且没有可用的令牌副本"
+                } else {
+                    "账号没有令牌副本，客户端也没提供密钥：请重新登录该账号，或在能读密钥的环境用一次签到/积分"
+                };
+                bail!("账号 {}：{hint}", &self.uid[..self.uid.len().min(8)])
+            }
+        }
+    }
+
+    /// 账号存档里的令牌是不是比 hub 当前保存的副本更新。
+    pub fn archive_newer_than_vault(&self) -> bool {
+        match crate::vault::get(&self.uid) {
+            Some(t) => self.expires_at > t.expires_at || self.refresh_expires_at > t.refresh_expires_at,
+            None => true,
+        }
+    }
+
+    /// 把账号存档的最新令牌写入 hub 副本（仅在有密钥且能解密时）。
+    pub fn sync_vault(&self, key: &AtRestKey) -> Result<bool> {
+        let access = self.access_token(key)?;
+        let refresh = self.refresh_token(key)?;
+        let fresh = crate::vault::VaultToken {
+            uid: self.uid.clone(),
+            domain: self.domain.clone(),
+            expires_at: self.expires_at,
+            refresh_expires_at: self.refresh_expires_at,
+            access_token: access,
+            refresh_token: refresh,
+            saved_at: crate::now_secs(),
+        };
+        crate::vault::merge_fresher(&fresh)
     }
 
     /// 只要 access token 的便捷版本。

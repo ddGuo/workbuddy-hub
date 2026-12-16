@@ -17,6 +17,14 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
+
+/// 所有对 `checkin.json` 的「读 → 改 → 写」都在这把锁内完成。
+///
+/// 之前 `checkin_set_auto`（UI 线程，改 auto）与 `run_checkins`（后台线程，
+/// 耗时数分钟，最后整份覆盖保存）各自独立 load/save：用户签到期间关掉自动签到，
+/// 签到完成时会把 auto=true 又写回去。
+static CHECKIN_STORE_LOCK: Mutex<()> = Mutex::new(());
 
 /// 一次签到要用到的凭据。只在本进程内存里存在。
 pub struct Credentials<'a> {
@@ -105,8 +113,20 @@ impl CheckinStore {
             fs::create_dir_all(dir)?;
         }
         let text = serde_json::to_string_pretty(self)?;
-        fs::write(path, text).with_context(|| format!("写入 {} 失败", path.display()))?;
-        Ok(())
+        crate::fs_atomic::write_atomic(path, text.as_bytes())
+            .with_context(|| format!("写入 {} 失败", path.display()))
+    }
+
+    /// 在进程内锁保护下读取并修改存储，修改函数返回 `Err` 时不写盘。
+    pub fn update<T>(
+        path: &Path,
+        f: impl FnOnce(&mut CheckinStore) -> Result<T>,
+    ) -> Result<T> {
+        let _guard = CHECKIN_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = Self::load(path);
+        let out = f(&mut store)?;
+        store.save(path)?;
+        Ok(out)
     }
 
     /// 今天已签的账号数 / 有记录的账号数。
@@ -124,6 +144,47 @@ impl CheckinStore {
         }
         (done, total)
     }
+}
+
+/// 只切换自动签到开关，不影响正在进行的签到结果。
+pub fn set_auto(path: &Path, enabled: bool) -> Result<CheckinStore> {
+    CheckinStore::update(path, |store| {
+        store.auto = enabled;
+        Ok(store.clone())
+    })
+}
+
+/// 把一个账号的签到结果并入最新存储（不整份覆盖别的线程写入的字段）。
+pub fn record_result(path: &Path, record: CheckinRecord, summary: String) -> Result<CheckinStore> {
+    CheckinStore::update(path, |store| {
+        store.records.insert(record.uid.clone(), record);
+        store.last_run = crate::now_secs();
+        store.last_summary = summary;
+        Ok(store.clone())
+    })
+}
+
+/// 失败记录是不是「凭据问题」而不是网络/服务端临时故障。
+///
+/// 凭据问题在用户重新登录或令牌副本更新后会立刻恢复，**不应该**吃 6 小时退避；
+/// 否则界面会长时间停在「登录态已失效」，即使客户端已经重新登录。
+///
+/// 旧版本把 401 的提示改写成了不含 "401" 的中文文案，所以这里同时识别中英文案。
+pub fn is_auth_failure(message: &str) -> bool {
+    const MARKERS: [&str; 11] = [
+        "401",
+        "登录态已失效",
+        "登录状态已失效",
+        "访问令牌已过期",
+        "令牌副本已过期",
+        "令牌已过期",
+        "没有令牌副本",
+        "令牌副本已损坏",
+        "读取令牌失败",
+        "无法解密",
+        "缺少 auth",
+    ];
+    MARKERS.iter().any(|m| message.contains(m))
 }
 
 /// 查活动状态（只读，不会领）。
@@ -359,6 +420,16 @@ mod tests {
         assert!(is_already_claimed("already checked in"));
         assert!(!is_already_claimed("HTTP 401 · 登录已失效"));
         assert!(!is_already_claimed("HTTP 500 · internal error"));
+    }
+
+    #[test]
+    fn classifies_auth_failures_for_retry_policy() {
+        assert!(is_auth_failure("HTTP 401 · Unauthorized"));
+        assert!(is_auth_failure("登录态已失效，请重新登录该账号"));
+        assert!(is_auth_failure("读取令牌失败：账号 223d342c：令牌副本已过期"));
+        assert!(!is_auth_failure("请求失败：Could not resolve host"));
+        assert!(!is_auth_failure("HTTP 500 · internal error"));
+        assert!(!is_auth_failure("HTTP 400 · 今天已签到"));
     }
 
     #[test]

@@ -296,6 +296,18 @@ export default function App() {
     const un4 = listen<string>('accounts-updated', () => {
       listAccounts().then(setAccounts).catch(() => {});
     });
+    // 客户端登录/重新登录/刷新令牌后：后端已同步最新令牌并清掉旧失效标记。
+    // 这里立刻重读账号、签到、积分与资料，避免界面继续显示上一份「已过期/登录失效」。
+    const unAuth = listen<string>('auth-changed', (e) => {
+      const changedUid = e.payload || null;
+      listAccounts().then(setAccounts).catch(() => {});
+      checkinOverview().then(setCheckin).catch(() => {});
+      creditsOverview().then(setCredits).catch(() => {});
+      profilesOverview().then(setProfiles).catch(() => {});
+      // 令牌已更新：只对该账号主动拉一次积分，实时确认它是否真的仍可用。
+      // 不在这里全量刷新所有账号（每个账号一次网络请求，代价大）。
+      creditsRefresh(changedUid ?? undefined).then(setCredits).catch(() => {});
+    });
     // 后台签到/积分刷新完成后推一次整份记录
     const un5 = listen<CheckinStore>('checkin-updated', (e) => setCheckin(e.payload));
     const un6 = listen<CreditStore>('credits-updated', (e) => setCredits(e.payload));
@@ -326,6 +338,7 @@ export default function App() {
       void un2.then((f) => f());
       void un3.then((f) => f());
       void un4.then((f) => f());
+      void unAuth.then((f) => f());
       void un5.then((f) => f());
       void un6.then((f) => f());
       void un7.then((f) => f());
@@ -413,24 +426,42 @@ export default function App() {
   useEffect(() => {
     if (!isTauri) return;
     let timer = 0;
+    // 从托盘/其他窗口切回 hub：不仅刷新任务列表，也要重新读一遍账号状态。
+    // 旧实现只重读 tasks/auth/accounts，checkin/credits/profiles 停留在上一次
+    // 的「登录失效 / 凭据已过期」，用户重新登录后回到 hub 仍然显示过期。
+    const refreshAll = () => {
+      void (async () => {
+        const next = await authState();
+        setAuth(next);
+        setCurrent(next.current_uid ?? '');
+        if (next.logged_in) {
+          await syncAccounts().catch(() => {});
+          listAccounts().then(setAccounts).catch(() => {});
+        }
+        listTasks().then(setTasks).catch(() => {});
+        checkinOverview().then(setCheckin).catch(() => {});
+        creditsOverview().then(setCredits).catch(() => {});
+        profilesOverview().then(setProfiles).catch(() => {});
+        // 只对当前登录账号主动确认一次积分；其余账号读本地缓存，
+        // 后台每 10 分钟本来就会全量刷新，避免每次切回窗口都发 7 个请求。
+        if (next.logged_in && next.current_uid) {
+          creditsRefresh(next.current_uid).then(setCredits).catch(() => {});
+        }
+        scanLimits().then(setLimits).catch(() => {});
+      })();
+    };
     const onFocus = () => {
       window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        void (async () => {
-          const next = await authState();
-          setAuth(next);
-          setCurrent(next.current_uid ?? '');
-          if (next.logged_in) {
-            await syncAccounts().catch(() => {});
-            listAccounts().then(setAccounts).catch(() => {});
-          }
-          listTasks().then(setTasks).catch(() => {});
-        })();
-      }, 500);
+      timer = window.setTimeout(refreshAll, 500);
+    };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') onFocus();
     };
     window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisible);
     return () => {
       window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisible);
       window.clearTimeout(timer);
     };
   }, []);
@@ -733,6 +764,12 @@ export default function App() {
           },
         });
         setToast({ kind: 'err', text: `确认限流：${r.message || '服务端返回 429'}` });
+      } else if (r.http_status >= 400) {
+        // 401/403/5xx 等不是「可用」：如实提示服务端返回的错误，不要误导用户。
+        setToast({
+          kind: 'err',
+          text: `验证失败（HTTP ${r.http_status}）：${r.message || '服务端返回错误'}`,
+        });
       } else {
         setToast({ kind: 'ok', text: `${r.model} 当前可用（HTTP ${r.http_status}）` });
       }
@@ -852,8 +889,8 @@ export default function App() {
     setCredModal({ ...credModal, busy: true });
     try {
       if (credModal.mode === 'export') {
-        const n = await exportCredentials(credModal.path, pwd);
-        setToast({ kind: 'ok', text: `已导出 ${n} 个账号，文件：${credModal.path}` });
+            const n = await exportCredentials(credModal.path, pwd);
+            setToast({ kind: 'ok', text: `已导出 ${n} 个账号，文件：${credModal.path}` });
       } else {
         const r = await importCredentials(credModal.path, pwd);
         setToast({
@@ -1190,10 +1227,14 @@ export default function App() {
                 const fresh = ck && ck.date === today;
                 const expiredAcct = isExpired(a);
                 const cr = credits?.credits?.[a.uid];
+                // valid=false 有两种：真被吊销，或仅 access token 过期而 refresh token 仍有效。
+                // 后者切回时客户端能自动续期，不能当成「登录失效」禁掉切换。
                 const invalidToken = cr?.valid === false;
+                const accessExpired = invalidToken && cr?.access_expired === true;
+                const tokenRevoked = invalidToken && !accessExpired;
                 const acctLimits = limitsByUid.get(a.uid) ?? [];
                 const limited = acctLimits.length > 0;
-                const blocked = invalidToken
+                const blocked = tokenRevoked
                   ? '登录态已失效，请先在客户端登录一次该账号'
                   : switchBlockReason(a);
                 return (
@@ -1201,7 +1242,7 @@ export default function App() {
                     key={a.uid}
                     className={`account ${a.isCurrent ? 'current' : ''} ${
                       a.taskCount === 0 ? 'empty' : ''
-                    } ${expiredAcct || invalidToken ? 'expired' : ''} ${
+                    } ${expiredAcct || tokenRevoked ? 'expired' : ''} ${
                       limited ? 'limited' : ''
                     }`}
                     title={`${labelOf(a.uid, a.short_uid)}${
@@ -1221,7 +1262,14 @@ export default function App() {
                         {a.taskCount > 0 && <span className="badge">{a.taskCount}</span>}
                       </div>
                       <div className="account-sub">
-                        {invalidToken ? (
+                        {accessExpired ? (
+                          <span
+                            className="expired-text"
+                            title="访问令牌已过期，刷新令牌仍有效；切回该账号时客户端会自动续期"
+                          >
+                            访问令牌过期
+                          </span>
+                        ) : invalidToken ? (
                           <span className="expired-text" title="服务端已不认这个账号的令牌">
                             登录失效
                           </span>
@@ -1783,7 +1831,7 @@ export default function App() {
             <div className="modal-body">
               <p className="cred-hint">
                 {credModal.mode === 'export'
-                  ? '文件用这个密码加密（PBKDF2 + AES-256-GCM）。换电脑导入时要输入同一个密码。'
+                  ? '文件用这个密码加密（PBKDF2-HMAC-SHA256 600,000 次 + AES-256-GCM）。换电脑导入时要输入同一个密码，密码丢失无法恢复。'
                   : '输入导出时设置的密码。只导入本机没有、或更新的账号令牌。'}
               </p>
               <input

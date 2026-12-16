@@ -196,6 +196,8 @@ export interface CreditSummary {
   updated_at: number;
   /** 服务端是否仍认这个账号的令牌 */
   valid: boolean;
+  /** valid=false 是因为访问令牌过期（刷新令牌仍有效，切回时由客户端自动续期） */
+  access_expired?: boolean;
 }
 
 export interface CreditStore {

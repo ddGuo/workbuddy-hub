@@ -6,6 +6,48 @@ use serde::Serialize;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// 取当前客户端 at-rest 密钥；任何失败都返回 None。
+///
+/// `force=true` 用于用户明确手动触发的操作（绕过失败冷却）；
+/// 后台轮询用 `force=false`，失败一次后会安静冷却，不会反复拉起客户端进程。
+/// 不是 Electron 本体 / RunAsNode 被关闭的客户端直接跳过，避免误启动 GUI。
+fn probe_client_key(force: bool) -> Option<AtRestKey> {
+    let exe = client_compat::find_exe()?;
+    if !client_compat::can_probe_secret(&exe) {
+        return None;
+    }
+    let secret = if force {
+        client_compat::at_rest_secret_force(&exe)
+    } else {
+        client_compat::at_rest_secret(&exe)
+    }
+    .ok()?;
+    Some(AtRestKey::from_secret(&secret))
+}
+
+/// 后台/自动路径：带失败冷却的密钥读取（读不到时可退回 hub 令牌副本）。
+fn account_client_key() -> Option<AtRestKey> {
+    probe_client_key(false)
+}
+
+/// 手动路径：用户明确点击（导出、导入、主动探测、确认切号）时强制重试一次。
+fn account_client_key_force() -> Option<AtRestKey> {
+    probe_client_key(true)
+}
+
+/// 现在有没有可用于访问账号接口的明文令牌？
+///
+/// 后台签到/积分/资料的调度门禁：能读密钥解密存档，或者 hub 副本里还有
+/// 刷新令牌未过期的条目，二者满足其一即可。两者都没有才整轮跳过，
+/// 不再把「必须能读到客户端密钥」当成前提（5.12+ 无密钥但已有副本的用户
+/// 过去因此被静默跳过整个后台任务）。
+fn account_token_available() -> bool {
+    if probe_client_key(false).is_some() {
+        return true;
+    }
+    hub_core::vault::count() > 0
+}
+
 /// `sync_accounts` 的返回：当前账号 uid，以及从旧版 DSH 导入了几条。
 /// 新限流事件：推给界面做右下角提醒。
 #[derive(Serialize, Clone)]
@@ -149,26 +191,77 @@ fn db_path() -> Result<std::path::PathBuf, String> {
 /// 这样以后客户端升级到 5.12（不再提供密钥），签到/积分/导出还能靠副本继续跑。
 /// 读不到密钥就静默跳过，不影响登录本身。
 fn seed_vault(uid: &str) {
+    // 以最新存档为准：只有存档里的令牌比副本新时才覆盖，绝不拿旧副本回写。
+    // 同步后清掉旧令牌造成的「登录失效」标记。
+    let _ = sync_vault_from_archive(uid);
+    clear_stale_auth_marks(uid);
+}
+
+/// 忘记某个账号基于旧令牌产生的失败缓存。
+///
+/// 重新登录或令牌刷新后调用：旧的「登录态已失效」签到记录与 credits 标记
+/// 必须清掉，否则界面会一直显示过期，直到 6 小时退避结束或下一次后台刷新。
+fn clear_stale_auth_marks(uid: &str) {
+    // 签到：当天（或任何日期）的凭据类错误记录直接移除，让下一轮立即重试。
+    if let Ok(path) = checkin_store_path() {
+        let has_stale = checkin::CheckinStore::load(&path)
+            .records
+            .get(uid)
+            .map(|r| r.state == "error" && checkin::is_auth_failure(&r.message))
+            .unwrap_or(false);
+        if has_stale {
+            let _ = checkin::CheckinStore::update(&path, |store| {
+                store.records.remove(uid);
+                Ok(())
+            });
+        }
+    }
+    // 积分：valid=false 是基于旧令牌的 401 标记。清除后下一轮刷新会重新判断。
+    if let Ok(path) = credits_store_path() {
+        let has_stale = credit::CreditStore::load(&path)
+            .credits
+            .get(uid)
+            .map(|c| !c.valid)
+            .unwrap_or(false);
+        if has_stale {
+            let _ = credit::CreditStore::update(&path, |store| {
+                store.credits.remove(uid);
+                Ok(())
+            });
+        }
+    }
+}
+
+/// 从存档同步当前账号到 hub 副本，并清掉旧令牌造成的失效标记。
+///
+/// 用于客户端登录/刷新令牌后（mtime 变化）以及重新登录后的恢复路径。
+/// 返回同步的 uid（若有）。
+fn sync_vault_from_archive(uid: &str) -> bool {
     let Some(exe) = client_compat::find_exe() else {
-        return;
+        return false;
     };
     if !client_compat::can_probe_secret(&exe) {
-        return;
+        return false;
     }
-    let Some(key) = client_compat::at_rest_secret(&exe)
-        .ok()
-        .map(|s| AtRestKey::from_secret(&s))
-    else {
-        return;
+    let Ok(secret) = client_compat::at_rest_secret_force(&exe) else {
+        return false;
     };
+    let key = AtRestKey::from_secret(&secret);
     let Ok(dir) = client_compat::accounts_dir() else {
-        return;
+        return false;
     };
     let Ok(list) = account_store::load(&dir) else {
-        return;
+        return false;
     };
-    if let Some(a) = list.iter().find(|a| a.uid == uid) {
-        let _ = a.tokens(Some(&key));
+    let Some(a) = list.iter().find(|a| a.uid == uid) else {
+        return false;
+    };
+    match a.sync_vault(&key) {
+        Ok(changed) => {
+            clear_stale_auth_marks(uid);
+            changed
+        }
+        Err(_) => false,
     }
 }
 
@@ -180,6 +273,11 @@ fn sync_accounts() -> Result<SyncAccountsOut, String> {
         Some(auth) => account_store::save_current(&auth, &dir).map_err(|e| e.to_string())?,
         None => None,
     };
+    if let Some(uid) = &current {
+        // 保存到存档后立刻同步到 hub 令牌副本并清掉旧令牌的失效标记，
+        // 这样用户刚在客户端重新登录完，切回 hub 就能看到新鲜状态。
+        seed_vault(uid);
+    }
     let imported = match client_compat::legacy_accounts_dir() {
         Ok(dsh) => account_store::import_from_dsh(&dsh, &dir).map_err(|e| e.to_string())?,
         Err(_) => 0,
@@ -240,27 +338,59 @@ async fn check_update() -> Result<hub_core::update::UpdateInfo, String> {
 /// 打开本项目的发布页（只允许 GitHub 上的本项目地址）。
 #[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
-    let link = url.trim();
-    if !link.starts_with("https://github.com/ddGuo/workbuddy-hub")
-        && !link.starts_with("https://api.github.com/repos/ddGuo/workbuddy-hub")
-    {
-        return Err("只允许打开本项目的发布页".into());
-    }
+    let link = validate_release_url(url.trim())?;
+    // 使用系统 ShellExecute 直接打开，不经过 cmd.exe，杜绝元字符解释。
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", link])
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", &link])
             .spawn()
             .map_err(|e| format!("打开浏览器失败：{e}"))?;
     }
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
-            .arg(link)
+            .arg(&link)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败：{e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&link)
             .spawn()
             .map_err(|e| format!("打开浏览器失败：{e}"))?;
     }
     Ok(())
+}
+
+/// 只允许打开本项目 GitHub 上固定域名 + 固定仓库路径的链接。
+///
+/// 旧实现只做字符串前缀判断：`https://github.com/ddGuo/workbuddy-hub-xxx`
+/// 之类的其它仓库也能通过；而且经 `cmd /C start` 解释存在命令元字符风险。
+fn validate_release_url(link: &str) -> Result<String, String> {
+    let allowed_hosts = ["github.com/ddGuo/workbuddy-hub", "api.github.com/repos/ddGuo/workbuddy-hub"];
+    for base in allowed_hosts {
+        if let Some(rest) = link.strip_prefix("https://").and_then(|s| s.strip_prefix(base)) {
+            // 前缀之后必须是结尾、/、? 或 #，不能匹配到 workbuddy-hub-evil 这类别的仓库。
+            let boundary_ok = rest.is_empty()
+                || rest.starts_with('/')
+                || rest.starts_with('?')
+                || rest.starts_with('#');
+            // 只允许正常 URL 字符（RFC 3986 保留/未保留字符），拒绝空白、控制字符、
+            // 非 ASCII、反斜杠、以及 shell 元字符 $ ` ' " ( ) 等。
+            let safe_chars = rest.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, '-' | '.' | '_' | '~' | '/' | '?' | '=' | '&' | '#' | ':' | '+')
+            });
+            // 路径层数限制在本项目发布页常见深度内（/releases/tag/v0.1.31、/releases/latest）。
+            let depth_ok = rest.trim_start_matches(['/', '?', '#']).matches('/').count() <= 4;
+            if boundary_ok && safe_chars && depth_ok {
+                return Ok(link.to_string());
+            }
+        }
+    }
+    Err("只允许打开本项目的 GitHub 仓库或发布页".into())
 }
 
 /// 手动指定客户端可执行文件。
@@ -304,6 +434,20 @@ fn delete_account_blocking(app: &tauri::AppHandle, uid: &str) -> Result<(), Stri
         }
     }
     account_store::delete_account(&dir, uid).map_err(|e| e.to_string())?;
+    // 存档删除后，hub 自己的令牌副本与对应的显示缓存也不应再保留。
+    let _ = hub_core::vault::remove(uid);
+    if let Ok(path) = credits_store_path() {
+        let mut store = credit::CreditStore::load(&path);
+        if store.credits.remove(uid).is_some() {
+            let _ = store.save(&path);
+        }
+    }
+    if let Ok(path) = checkin_store_path() {
+        let mut store = checkin::CheckinStore::load(&path);
+        if store.records.remove(uid).is_some() {
+            let _ = store.save(&path);
+        }
+    }
     let _ = app.emit("accounts-updated", "");
     Ok(())
 }
@@ -485,24 +629,6 @@ const RUN_NAME: &str = "WorkBuddyHub";
 /// 同一时间只允许一轮签到：调度线程和用户点「立即签到」可能撞在一起。
 static CHECKIN_RUNNING: AtomicBool = AtomicBool::new(false);
 
-/// 账号重新登录后，把当天残留的签到失败记录清掉，让下一轮立即重试。
-fn clear_checkin_error(uid: &str) {
-    let Ok(path) = checkin_store_path() else {
-        return;
-    };
-    let mut store = checkin::CheckinStore::load(&path);
-    let today = hub_core::format_date(hub_core::now_secs());
-    let stale = store
-        .records
-        .get(uid)
-        .map(|r| r.date == today && r.state == "error")
-        .unwrap_or(false);
-    if stale {
-        store.records.remove(uid);
-        let _ = store.save(&path);
-    }
-}
-
 fn checkin_store_path() -> Result<std::path::PathBuf, String> {
     let hub = client_compat::hub_dir().map_err(|e| e.to_string())?;
     Ok(hub.join("checkin.json"))
@@ -523,25 +649,29 @@ fn run_checkins(
     }
     let result = (|| -> Result<checkin::CheckinStore, String> {
         let path = checkin_store_path()?;
-        let mut store = checkin::CheckinStore::load(&path);
+        let snapshot = checkin::CheckinStore::load(&path);
         let today = hub_core::format_date(hub_core::now_secs());
 
-        let exe = client_compat::find_exe().ok_or("找不到 WorkBuddy.exe，无法取账号密钥")?;
-        // 手动点「立即签到」时不给失败冷却挡路
-        // 5.12 之后可能拿不到密钥：此时退回 hub 自己的令牌副本
-        let key = (if force {
-            client_compat::at_rest_secret_force(&exe)
-        } else {
-            client_compat::at_rest_secret(&exe)
-        })
-        .ok()
-        .map(|secret| AtRestKey::from_secret(&secret));
+        // 5.12 之后可能拿不到密钥：此时退回 hub 自己的令牌副本，所以找不到 exe
+        // 或取密钥失败都不应阻断整轮签到。
+        let key = client_compat::find_exe()
+            .and_then(|exe| {
+                if force {
+                    client_compat::at_rest_secret_force(&exe)
+                } else {
+                    client_compat::at_rest_secret(&exe)
+                }
+                .ok()
+            })
+            .map(|secret| AtRestKey::from_secret(&secret));
         let dir = client_compat::accounts_dir().map_err(|e| e.to_string())?;
         let accounts = account_store::load(&dir).map_err(|e| e.to_string())?;
 
         let mut claimed = 0usize;
         let mut already = 0usize;
         let mut failed = 0usize;
+        // 本轮各账号的结果先放这里，最后在锁内一次性合并进最新存储。
+        let mut results: Vec<checkin::CheckinRecord> = Vec::new();
 
         for a in &accounts {
             if let Some(f) = only.as_deref() {
@@ -551,12 +681,13 @@ fn run_checkins(
             }
             // 已签过的账号也要拉一次状态：剩余积分会随使用变化，列表要显示最新值。
             // 只有「今天失败过」的账号在 6 小时内不重试（手动点击除外）。
-            if let Some(r) = store.records.get(&a.uid) {
-                // 401 不适用 6 小时退避：重新登录后令牌就变了，下一轮应该立刻重试
+            if let Some(r) = snapshot.records.get(&a.uid) {
+                // 凭据类失败不适用 6 小时退避：重新登录/刷新令牌后应该立刻重试。
+                // 注意不能只找 "401"：旧版本会把 401 改写成不含状态码的中文文案。
                 if !force
                     && r.date == today
                     && r.state == "error"
-                    && !r.message.contains("401")
+                    && !checkin::is_auth_failure(&r.message)
                     && hub_core::now_secs() - r.updated_at < 6 * 3600
                 {
                     failed += 1;
@@ -564,6 +695,8 @@ fn run_checkins(
                 }
             }
             if a.refresh_expires_at <= hub_core::now_secs() {
+                // 存档已过期：同样计入失败（不再静默跳过，摘要才准确）。
+                failed += 1;
                 continue;
             }
             if let Some(app) = app {
@@ -573,8 +706,7 @@ fn run_checkins(
                 Ok(t) => t,
                 Err(e) => {
                     failed += 1;
-                    store.records.insert(
-                        a.uid.clone(),
+                    results.push(
                         checkin::CheckinRecord {
                             uid: a.uid.clone(),
                             date: today.clone(),
@@ -595,8 +727,20 @@ fn run_checkins(
                 domain: &a.domain,
             };
             let mut rec = checkin::check_and_claim(&creds, &today);
-            if rec.state == "error" && rec.message.contains("401") {
-                rec.message = "登录态已失效，请重新登录该账号".into();
+            if rec.state == "error" {
+                let lower = rec.message.to_lowercase();
+                if rec.message.contains("401")
+                    || lower.contains("unauthorized")
+                    || rec.message.contains("登录态已失效")
+                {
+                    rec.message = if a.expires_at <= hub_core::now_secs()
+                        && a.refresh_expires_at > hub_core::now_secs()
+                    {
+                        "访问令牌已过期，切回该账号时客户端会自动续期".into()
+                    } else {
+                        "登录态已失效，请重新登录该账号".into()
+                    };
+                }
             }
             match rec.state.as_str() {
                 "claimed" => claimed += 1,
@@ -604,16 +748,25 @@ fn run_checkins(
                 "inactive" => {}
                 _ => failed += 1,
             }
-            store.records.insert(a.uid.clone(), rec);
+            results.push(rec);
         }
 
-        store.last_run = hub_core::now_secs();
-        store.last_summary = if failed > 0 {
+        let last_run = hub_core::now_secs();
+        let last_summary = if failed > 0 {
             format!("新签 {claimed} · 已签 {already} · 失败 {failed}")
         } else {
             format!("新签 {claimed} · 已签 {already}")
         };
-        store.save(&path).map_err(|e| e.to_string())?;
+        // 重新读最新的 auto/其它记录，只并入本轮结果，不覆盖期间别的线程写入。
+        let store = checkin::CheckinStore::update(&path, |latest| {
+            for rec in &results {
+                latest.records.insert(rec.uid.clone(), rec.clone());
+            }
+            latest.last_run = last_run;
+            latest.last_summary = last_summary.clone();
+            Ok(latest.clone())
+        })
+        .map_err(|e| e.to_string())?;
         if let Some(app) = app {
             let _ = app.emit("checkin-updated", &store);
         }
@@ -645,9 +798,7 @@ async fn export_credentials(path: String, password: String) -> Result<usize, Str
 
 fn export_credentials_blocking(path: &str, password: &str) -> Result<usize, String> {
     // 导出只要有明文令牌就行：先看 hub 副本，再退回客户端密钥
-    let key = client_compat::find_exe()
-        .and_then(|exe| client_compat::at_rest_secret_force(&exe).ok())
-        .map(|secret| AtRestKey::from_secret(&secret));
+    let key = account_client_key_force();
     let dir = client_compat::accounts_dir().map_err(|e| e.to_string())?;
     let accounts = account_store::load(&dir).map_err(|e| e.to_string())?;
     let now = hub_core::now_secs();
@@ -701,9 +852,7 @@ fn import_credentials_blocking(
     // 导入有两种模式：
     // - 有密钥：重新封装成客户端信封写进账号库（能切号）
     // - 没密钥（5.12）：只写 hub 的令牌副本（签到/积分/导出可用，不能切到该账号）
-    let key = client_compat::find_exe()
-        .and_then(|exe| client_compat::at_rest_secret_force(&exe).ok())
-        .map(|secret| AtRestKey::from_secret(&secret));
+    let key = account_client_key_force();
     let dir = client_compat::accounts_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建账号库目录失败：{e}"))?;
     let existing = account_store::load(&dir).map_err(|e| e.to_string())?;
@@ -791,9 +940,7 @@ async fn probe_model(uid: String, model: String) -> Result<model_probe::ProbeRes
 }
 
 fn probe_model_blocking(uid: &str, model: &str) -> Result<model_probe::ProbeResult, String> {
-    let key = client_compat::find_exe()
-        .and_then(|exe| client_compat::at_rest_secret_force(&exe).ok())
-        .map(|secret| AtRestKey::from_secret(&secret));
+    let key = account_client_key_force();
     let dir = client_compat::accounts_dir().map_err(|e| e.to_string())?;
     let accounts = account_store::load(&dir).map_err(|e| e.to_string())?;
     let account = accounts
@@ -835,15 +982,15 @@ fn credits_refresh_blocking(
 ) -> Result<credit::CreditStore, String> {
     use tauri::Emitter;
 
+    // 与手动签到触发的刷新、后台定时线程串行，避免两个线程各读各写把结果覆盖。
+    static CREDITS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = CREDITS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = credits_store_path()?;
-    let mut store = credit::CreditStore::load(&path);
-
-    let key = client_compat::find_exe()
-        .and_then(|exe| client_compat::at_rest_secret(&exe).ok())
-        .map(|secret| AtRestKey::from_secret(&secret));
+    let key = account_client_key();
     let dir = client_compat::accounts_dir().map_err(|e| e.to_string())?;
     let accounts = account_store::load(&dir).map_err(|e| e.to_string())?;
     let now = hub_core::now_secs();
+    let mut updates: Vec<(String, Option<credit::CreditSummary>)> = Vec::new();
 
     for a in &accounts {
         if let Some(f) = only.as_deref() {
@@ -855,6 +1002,9 @@ fn credits_refresh_blocking(
             continue;
         }
         let Ok(token) = a.access_token_any(key.as_ref()) else {
+            // 完全拿不到可用凭据：旧的 401 标记已不代表当前状态（可能重新登录过），
+            // 清掉以免界面一直显示「登录失效」。
+            updates.push((a.uid.clone(), None));
             continue;
         };
         let creds = checkin::Credentials {
@@ -864,26 +1014,47 @@ fn credits_refresh_blocking(
         };
         match credit::fetch(&creds) {
             Ok(summary) => {
-                store.credits.insert(a.uid.clone(), summary);
+                updates.push((a.uid.clone(), Some(summary)));
             }
-            Err(e) if e.to_string().contains("401") => {
-                // 服务端不认这个令牌了，界面上直接标「登录失效」
-                store.credits.insert(
+            Err(e) if e.to_string().contains("401") || e.to_string().contains("403") => {
+                // 服务端不认这个令牌了，界面上直接标「登录失效」。
+                // 只有确实是刚取到的新鲜令牌才标；若只是令牌副本过期，走上面的分支。
+                // 若 access token 已过期但 refresh token 仍有效：官方客户端切回该账号时
+                // 会用 refresh token 自动续期，这不是永久失效，由前端显示为「访问令牌过期」。
+                updates.push((
                     a.uid.clone(),
-                    credit::CreditSummary {
+                    Some(credit::CreditSummary {
                         remaining: 0.0,
                         total: 0.0,
                         packages: 0,
                         updated_at: hub_core::now_secs(),
                         valid: false,
-                    },
-                );
+                        access_expired: a.expires_at <= now && a.refresh_expires_at > now,
+                    }),
+                ));
             }
             Err(_) => {}
         }
     }
 
-    store.save(&path).map_err(|e| e.to_string())?;
+    let store = if updates.is_empty() && path.exists() {
+        credit::CreditStore::load(&path)
+    } else {
+        credit::CreditStore::update(&path, |latest| {
+            for (uid, value) in &updates {
+                match value {
+                    Some(summary) => {
+                        latest.credits.insert(uid.clone(), summary.clone());
+                    }
+                    None => {
+                        latest.credits.remove(uid);
+                    }
+                }
+            }
+            Ok(latest.clone())
+        })
+        .map_err(|e| e.to_string())?
+    };
     if let Some(app) = app {
         let _ = app.emit("credits-updated", &store);
     }
@@ -913,10 +1084,7 @@ async fn checkin_run(
 #[tauri::command]
 fn checkin_set_auto(enabled: bool) -> Result<checkin::CheckinStore, String> {
     let path = checkin_store_path()?;
-    let mut store = checkin::CheckinStore::load(&path);
-    store.auto = enabled;
-    store.save(&path).map_err(|e| e.to_string())?;
-    Ok(store)
+    checkin::set_auto(&path, enabled).map_err(|e| e.to_string())
 }
 
 fn profile_store_path() -> Result<std::path::PathBuf, String> {
@@ -938,39 +1106,44 @@ async fn profiles_refresh(force: Option<bool>) -> Result<profile::ProfileStore, 
 
 fn profiles_refresh_blocking(force: Option<bool>) -> Result<profile::ProfileStore, String> {
     let path = profile_store_path()?;
-    let mut store = profile::ProfileStore::load(&path);
+    let snapshot = profile::ProfileStore::load(&path);
     let now = hub_core::now_secs();
     let force = force.unwrap_or(false);
 
-    let key = client_compat::find_exe()
-        .and_then(|exe| client_compat::at_rest_secret(&exe).ok())
-        .map(|secret| AtRestKey::from_secret(&secret));
+    let key = account_client_key();
     let dir = client_compat::accounts_dir().map_err(|e| e.to_string())?;
     let accounts = account_store::load(&dir).map_err(|e| e.to_string())?;
+    let mut fetched: Vec<profile::Profile> = Vec::new();
 
     for a in &accounts {
-        if !force {
-            if let Some(p) = store.profiles.get(&a.uid) {
-                // 手机号不常变，7 天更新一次就够
-                if !p.phone.is_empty() && now - p.fetched_at < 7 * 86_400 {
-                    continue;
-                }
-            }
-        }
         if a.refresh_expires_at <= now {
             continue;
         }
         let Ok(token) = a.access_token_any(key.as_ref()) else {
             continue;
         };
+        if !force {
+            if let Some(p) = snapshot.profiles.get(&a.uid) {
+                // 手机号不常变，7 天更新一次就够
+                if !p.phone.is_empty() && now - p.fetched_at < 7 * 86_400 {
+                    continue;
+                }
+            }
+        }
         if let Ok(p) = profile::fetch(&a.domain, &token, &a.uid) {
-            store.profiles.insert(a.uid.clone(), p);
+            fetched.push(p);
         }
     }
 
-    store.last_run = now;
-    store.save(&path).map_err(|e| e.to_string())?;
-    Ok(store)
+    // 只把本轮成功拉到的资料合并进最新 store，避免覆盖其它线程的写入。
+    profile::ProfileStore::update(&path, |store| {
+        for p in &fetched {
+            store.profiles.insert(p.uid.clone(), p.clone());
+        }
+        store.last_run = now;
+        Ok(store.clone())
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// 是否已加入开机自启（读 HKCU Run 项，不写任何东西）。
@@ -1124,11 +1297,15 @@ fn switch_apply_blocking(app: &tauri::AppHandle, target: &str) -> Result<String,
     if key.is_none() {
         let _ = app.emit("switch-progress", "未取得客户端密钥，按原样搬运令牌");
     } else {
-        // 能解密时顺手更新副本，供以后无密钥时使用
+        // 能解密时以最新存档为准，顺手更新副本供以后无密钥时使用
         let _ = account.tokens(key.as_ref());
     }
 
-    if key.is_some() || hub_core::vault::get(&account.uid).is_some() {
+    // 只有确实能拿到「与即将写入内容一致的新鲜令牌」时才做服务端预检：
+    // - 有密钥：account.tokens 已优先解密最新存档并刷新副本；
+    // - 无密钥：拿不到明文，跳过预检。旧实现会拿陈旧副本去探测，旧令牌过期返回
+    //   401 就把本可正常切换的账号误判为 TOKEN_EXPIRED 拦下来。
+    if key.is_some() {
         // 切之前先问服务端这个令牌还认不认。失效的账号写进去，客户端启动后
         // 只会把用户踢回登录页；不如在这里拦下来，并告诉用户去登录一次。
         let _ = app.emit("switch-progress", "正在校验账号登录态…");
@@ -1151,13 +1328,14 @@ fn switch_apply_blocking(app: &tauri::AppHandle, target: &str) -> Result<String,
                 "TOKEN_EXPIRED:账号 {short} 的登录态已失效，请先在 WorkBuddy 客户端登录一次该账号，再回来切换"
             ));
         }
+        let _ = app.emit("switch-progress", "登录态校验通过");
     }
 
     let db = db_path()?;
     let (_, ownership_path, backup_dir) = daemon::hub_paths().map_err(|e| e.to_string())?;
 
     let app2 = app.clone();
-    daemon::switch_now(
+    let result = daemon::switch_now(
         account,
         key.as_ref(),
         &auth_path,
@@ -1168,9 +1346,16 @@ fn switch_apply_blocking(app: &tauri::AppHandle, target: &str) -> Result<String,
         move |msg| {
             let _ = app2.emit("switch-progress", msg);
         },
-    )?;
+    );
+    match result {
+        Ok(()) => {
+            // 切号成功：目标账号已有的旧的「登录失效」显示标记不再可信，清掉。
+            clear_stale_auth_marks(account.uid.as_str());
+            Ok(format!("已切换到 {short}，任务已归集。客户端正在重启。"))
+        }
+        Err(e) => Err(e),
+    }
 
-    Ok(format!("已切换到 {short}，任务已归集。客户端正在重启。"))
 }
 
 /// 把 `None` / `"current"` 解析成当前登录账号的 uid。
@@ -1431,11 +1616,9 @@ pub fn run() {
                     let mut last_full = 0i64;
                     loop {
                         let now = hub_core::now_secs();
-                        // 5.12 这类客户端取不到密钥：整轮跳过，别每 30 秒叫一次窗口
-                        let key_ok = client_compat::find_exe()
-                            .map(|exe| client_compat::can_probe_secret(&exe))
-                            .unwrap_or(false);
-                        if !key_ok {
+                        // 只要还有可用明文（可读密钥且能解密，或 hub 副本仍有效）就继续。
+                        // 以前这里要求必须能读到密钥，导致无密钥+有副本的机器后台刷新永远不走。
+                        if !account_token_available() {
                             std::thread::sleep(std::time::Duration::from_secs(300));
                             continue;
                         }
@@ -1602,9 +1785,11 @@ pub fn run() {
                                 if let Ok(dir) = client_compat::accounts_dir() {
                                     if let Ok(Some(uid)) = account_store::save_current(&auth, &dir)
                                     {
-                                        clear_checkin_error(&uid);
+                                        // 存档内容真的变了：令牌副本要同步为新值，
+                                        // 旧的「登录失效」标记要清掉，并通知前端立刻重读任务与状态。
                                         seed_vault(&uid);
-                                        let _ = handle.emit("accounts-updated", uid);
+                                        let _ = handle.emit("accounts-updated", uid.clone());
+                                        let _ = handle.emit("auth-changed", uid);
                                     }
                                 }
                                 last = stamp;
@@ -1655,8 +1840,10 @@ pub fn run() {
                     };
                     let mut seeded = 0usize;
                     for a in &list {
-                        if a.tokens(Some(&key)).is_ok() {
+                        // 只把副本同步为最新存档（不拿较旧存档降级较新副本）。
+                        if a.sync_vault(&key).is_ok() {
                             seeded += 1;
+                            clear_stale_auth_marks(&a.uid);
                         }
                     }
                     if seeded > 0 {
@@ -1676,6 +1863,7 @@ pub fn run() {
                         if let Ok(store) = profiles_refresh_blocking(None) {
                             let _ = handle.emit("profiles-updated", store);
                         }
+                        // 取密钥失败/冷却时这段时间内反复请求没有意义；每轮自己判断是否真的发出了请求。
                         std::thread::sleep(std::time::Duration::from_secs(600));
                     }
                 });
@@ -1691,18 +1879,10 @@ pub fn run() {
                         let auto = checkin_store_path()
                             .map(|p| checkin::CheckinStore::load(&p).auto)
                             .unwrap_or(true);
-                        if auto {
-                            // 拿不到密钥（客户端 5.12）就整轮跳过：
-                            // 签到必须要明文令牌，硬跑只会反复写失败记录。
-                            let key_ok = client_compat::find_exe()
-                                .map(|exe| {
-                                    client_compat::can_probe_secret(&exe)
-                                        && client_compat::at_rest_secret(&exe).is_ok()
-                                })
-                                .unwrap_or(false);
-                            if key_ok {
-                                let _ = run_checkins(Some(&handle), None, false);
-                            }
+                        // 只要存在可用明文令牌（钥匙可解密，或 hub 副本仍有效）就跑。
+                        // 以前要求必须能读到密钥，无密钥+有副本的用户自动签到被静默跳过。
+                        if auto && account_token_available() {
+                            let _ = run_checkins(Some(&handle), None, false);
                         }
                         std::thread::sleep(std::time::Duration::from_secs(1800));
                     }
@@ -1755,4 +1935,34 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("启动 Tauri 应用失败");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_url_allows_only_this_repository() {
+        for ok in [
+            "https://github.com/ddGuo/workbuddy-hub",
+            "https://github.com/ddGuo/workbuddy-hub/releases/latest",
+            "https://github.com/ddGuo/workbuddy-hub/releases/tag/v0.1.31",
+            "https://api.github.com/repos/ddGuo/workbuddy-hub/releases/latest",
+        ] {
+            assert!(validate_release_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://github.com/ddGuo/workbuddy-hub/releases/latest",
+            "https://github.com/ddGuo/workbuddy-hub-evil/releases/latest",
+            "https://github.com/ddGuo/workbuddy-hub.evil.com",
+            "https://github.com/ddGuo/workbuddy-hub@evil.com",
+            "https://github.com.evil.com/ddGuo/workbuddy-hub",
+            "https://github.com/ddGuo/workbuddy-hub/releases?x=$(calc)",
+            "https://github.com/ddGuo/workbuddy-hub/%5cevil",
+            "javascript:alert(1)",
+            "https://github.com/ddGuo/other/releases/latest",
+        ] {
+            assert!(validate_release_url(bad).is_err(), "应拒绝：{bad}");
+        }
+    }
 }

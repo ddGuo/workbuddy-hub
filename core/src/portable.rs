@@ -28,7 +28,11 @@ use sha2::{Digest, Sha256};
 
 pub const FORMAT: &str = "workbuddy-hub-credentials";
 pub const VERSION: u32 = 1;
-const ITERATIONS: u32 = 150_000;
+/// OWASP 对 PBKDF2-HMAC-SHA256 的现行建议量级（2023+）。
+/// 旧文件里的 `iterations` 字段原样生效，仍可打开旧导出；新导出用更强参数。
+const ITERATIONS: u32 = 600_000;
+/// 上限，防止恶意文件用极大值让导入长时间卡住。
+const MAX_ITERATIONS: u32 = 5_000_000;
 const SALT_LEN: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +84,7 @@ fn seal_with(payload: &ExportPayload, password: &str, iterations: u32) -> Result
     if password.chars().count() < 6 {
         bail!("密码至少 6 位");
     }
+    let iterations = iterations.clamp(1, MAX_ITERATIONS);
 
     let mut salt = [0u8; SALT_LEN];
     OsRng.fill_bytes(&mut salt);
@@ -130,6 +135,12 @@ pub fn open(text: &str, password: &str) -> Result<ExportPayload> {
     }
     if file.kdf.alg != "pbkdf2-hmac-sha256" || file.cipher.alg != "aes-256-gcm" {
         bail!("不支持的加密算法");
+    }
+    if file.kdf.iterations == 0 || file.kdf.iterations > MAX_ITERATIONS {
+        bail!(
+            "导出文件的密钥派生参数异常（{} 次），已拒绝",
+            file.kdf.iterations
+        );
     }
 
     let salt = STANDARD.decode(&file.kdf.salt).context("盐值损坏")?;
@@ -249,5 +260,19 @@ mod tests {
     #[test]
     fn rejects_short_password() {
         assert!(seal_with(&sample(), "123", 1000).is_err());
+    }
+
+    #[test]
+    fn default_export_uses_strengthened_kdf() {
+        let text = seal(&sample(), "hunter2").unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["kdf"]["iterations"], 600_000);
+    }
+
+    #[test]
+    fn rejects_absurd_iteration_count_on_open() {
+        let mut v: Value = serde_json::from_str(&seal_with(&sample(), "hunter2", 1000).unwrap()).unwrap();
+        v["kdf"]["iterations"] = Value::from(4_000_000_000u64);
+        assert!(open(&v.to_string(), "hunter2").is_err());
     }
 }

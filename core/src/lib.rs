@@ -14,6 +14,7 @@ pub mod credit;
 pub mod client_compat;
 pub mod client_control;
 pub mod daemon;
+pub mod fs_atomic;
 pub mod http;
 pub mod proc;
 pub mod profile;

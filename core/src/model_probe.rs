@@ -38,17 +38,29 @@ pub fn probe(c: &Credentials, model: &str) -> Result<ProbeResult> {
 
     let (code, text) = crate::http::send_raw("POST", &url, &headers, Some(&body))?;
     let message = extract_message(&text);
-    let (kind, reset_at) = rate_limit::classify(&message)
-        .map(|(k, r)| (Some(k), r))
-        .unwrap_or((None, None));
+    let classified = rate_limit::classify(&message);
+    let reset_at = classified.as_ref().and_then(|(_, r)| *r);
+    // 只有 HTTP 429 或服务端明确返回限流/额度类错误原文才算「限流」。
+    // 旧实现 `code == 429 || kind.is_some()` 会让 401/403/5xx 但正文含「额度」
+    // 等词的响应被当成限流；同时非 429 又完全正常时前端只提示「当前可用」，
+    // 401 也会被说成可用。把判断抽成纯函数便于测试。
+    let limited = is_limited_response(code, classified.is_some());
 
     Ok(ProbeResult {
         model: model.to_string(),
-        limited: code == 429 || kind.is_some(),
+        limited,
         http_status: code,
         message,
         reset_at,
     })
+}
+
+/// HTTP 状态码 + 正文分类是否构成「当前被限流」。
+///
+/// 429 一律是限流；其它状态码只有在服务端正文明确是限流/额度文案时才归类为限流
+/// （HTTP 401 是登录态失效，即使正文含「额度」也不能当限流）。
+pub fn is_limited_response(code: u16, text_classified: bool) -> bool {
+    code == 429 || (code != 401 && text_classified)
 }
 
 /// 从 JSON 或 SSE 文本里取出可读的错误信息。
@@ -71,4 +83,29 @@ fn extract_message(text: &str) -> String {
         .chars()
         .take(300)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_429_or_402_with_limit_text_is_limited() {
+        assert!(is_limited_response(429, false));
+        assert!(is_limited_response(402, true));
+        assert!(is_limited_response(200, true), "200 但正文明确是限流文案也算");
+        assert!(!is_limited_response(401, false), "401 是登录失效不是限流");
+        assert!(!is_limited_response(401, true), "401 即使正文提到额度也不是限流");
+        assert!(is_limited_response(403, true), "403 且正文明确是额度限制才算");
+        assert!(!is_limited_response(403, false));
+        assert!(!is_limited_response(200, false));
+    }
+
+    #[test]
+    fn extracts_error_message_from_json_and_sse() {
+        let j = r#"{"error":{"message":"429 rate limited"}}"#;
+        assert_eq!(extract_message(j), "429 rate limited");
+        let sse = "data: {\"error\":{\"message\":\"额度不足\"}}";
+        assert!(extract_message(sse).contains("额度不足"));
+    }
 }

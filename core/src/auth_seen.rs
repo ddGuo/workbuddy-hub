@@ -122,7 +122,7 @@ fn refresh_at(auth_file: &Path, state: &Path) -> Result<Option<AuthSeen>> {
     if let Some(dir) = state.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    let _ = fs::write(state, serde_json::to_string_pretty(&history)?);
+    let _ = crate::fs_atomic::write_atomic(state, serde_json::to_string_pretty(&history)?.as_bytes());
     Ok(Some(entry))
 }
 

@@ -8,6 +8,7 @@
 
 use crate::client_control;
 use crate::rate_limit::{self, LimitSignal};
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -45,11 +46,8 @@ impl RuntimeState {
     }
 
     pub fn save(&self, path: &Path) {
-        if let Some(dir) = path.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
         if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, text);
+            let _ = crate::fs_atomic::write_atomic(path, text.as_bytes());
         }
     }
 
@@ -196,13 +194,57 @@ pub fn check_switchable(
     Ok(())
 }
 
-/// 一次完整的换号动作。调用方负责确保此刻没有任务在跑。
+/// 切号前已存在的凭据与数据库各自备份文件的路径。
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct SwitchBackups {
+    /// 写凭据前对 auth 文件做的备份（`workbuddy-desktop.<stamp>.info`）
+    pub auth: Option<PathBuf>,
+    /// 归集前对 SQLite 做的在线快照（`workbuddy-<stamp>.db`）
+    pub db: Option<PathBuf>,
+    /// 本次操作前 `ownership.json` 的原始字节；None 表示此前不存在
+    pub ownership_previous: Option<Vec<u8>>,
+}
+
+impl SwitchBackups {
+    /// 只回滚任务归属与 ownership.json；不碰凭据、不重启客户端。
+    ///
+    /// 供 `task_unify::unify` 在提交后写 ownership 失败时自愈使用。
+    pub fn rollback_db_only(&self, db: &Path, ownership_path: &Path) -> anyhow::Result<()> {
+        if let Some(snapshot) = &self.db {
+            crate::task_unify::restore_db_from(snapshot, db)?;
+        }
+        match &self.ownership_previous {
+            Some(bytes) => crate::fs_atomic::write_atomic(ownership_path, bytes)?,
+            None => {
+                if ownership_path.exists() {
+                    std::fs::remove_file(ownership_path)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 备份凭据文件，供切号失败时恢复。
+pub fn backup_auth(auth_path: &Path, backup_dir: &Path) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(backup_dir)?;
+    let stamp = crate::format_ts(crate::now_secs()).replace(['-', ' ', ':'], "");
+    let backup = backup_dir.join(format!("workbuddy-desktop.{stamp}.info"));
+    let _ = std::fs::remove_file(&backup);
+    std::fs::copy(auth_path, &backup).context("备份凭据文件失败")?;
+    Ok(backup)
+}
+
+/// 完整切换：退出客户端 → 写凭据 → 归集 → 启动；**任一步失败自动回滚并恢复客户端**。
 ///
-/// 顺序：退出客户端 → 写凭据 → 归集任务 → 启动客户端。
-/// 之所以先退再写，是避免与客户端争抢 auth 文件和数据库写锁。
+/// 与旧实现相比：
+/// - 在动手之前先备份凭据文件与 `ownership.json`，并写好可恢复的 SQLite 快照；
+/// - 写凭据失败：客户端已退出，使用凭据备份恢复 auth 文件后重启客户端；
+/// - 归集失败或启动失败：恢复归档前快照、凭据备份与 ownership，再重启原账号客户端；
+/// - 回滚路径也覆盖「成功之后才被发现需要恢复」的情况，不需要人工拼接步骤。
 ///
-/// `report` 会在每一步之前被调用，界面据此显示「正在切换…」的进度，
-/// 而不是让用户对着一个没有反馈的按钮干等十几秒。
+/// `backups` 记录本次使用的备份位置，成功或失败都回填；失败时返回的 `Err` 文本会说明
+/// 是否已自动回滚成功。
 pub fn switch_now(
     target: &crate::account_store::Account,
     at_rest: Option<&crate::auth_crypto::AtRestKey>,
@@ -211,25 +253,101 @@ pub fn switch_now(
     ownership_path: &Path,
     backup_dir: &Path,
     exe: &Path,
+    report: impl FnMut(&str),
+) -> Result<(), String> {
+    let mut backups = SwitchBackups::default();
+    switch_now_with_backups(
+        target,
+        at_rest,
+        auth_path,
+        db,
+        ownership_path,
+        backup_dir,
+        exe,
+        &mut backups,
+        report,
+    )
+}
+
+/// 带备份回执的完整切换，供 GUI 在失败时展示/再次恢复。
+#[allow(clippy::too_many_arguments)]
+pub fn switch_now_with_backups(
+    target: &crate::account_store::Account,
+    at_rest: Option<&crate::auth_crypto::AtRestKey>,
+    auth_path: &Path,
+    db: &Path,
+    ownership_path: &Path,
+    backup_dir: &Path,
+    exe: &Path,
+    backups: &mut SwitchBackups,
     mut report: impl FnMut(&str),
 ) -> Result<(), String> {
+    // 0. 先留好一切可恢复的东西。任何一步失败都不会让当前登录态丢在半路。
+    backups.auth = Some(backup_auth(auth_path, backup_dir).map_err(|e| format!("备份凭据失败：{e:#}"))?);
+    backups.ownership_previous = std::fs::read(ownership_path).ok();
+    backups.db = Some(
+        crate::task_unify::backup_db(db, backup_dir)
+            .map_err(|e| format!("备份数据库失败：{e:#}"))?,
+    );
+
+    let rollback = |backups: &SwitchBackups, report: &mut dyn FnMut(&str)| -> String {
+        let mut problems = Vec::new();
+        report("操作失败，正在回滚…");
+        if let Err(e) = backups.rollback_db_only(db, ownership_path) {
+            problems.push(format!("恢复任务数据库/归属失败：{e:#}"));
+        }
+        if let Some(auth_backup) = &backups.auth {
+            if let Err(e) = crate::switch_engine::rollback(auth_backup, auth_path) {
+                problems.push(format!("恢复凭据失败：{e:#}"));
+            }
+        }
+        if let Err(e) = client_control::start(exe) {
+            problems.push(format!("重新启动客户端失败：{e}"));
+        } else if !client_control::wait_started(client_control::START_TIMEOUT) {
+            report("已回滚，但客户端启动较慢，请稍候");
+        }
+        if problems.is_empty() {
+            "已自动回滚到切换前的凭据与任务归属，并重新启动客户端".to_string()
+        } else {
+            format!("回滚过程中出现问题：{}", problems.join("；"))
+        }
+    };
+
     report("正在退出客户端…");
-    let graceful = client_control::quit(client_control::QUIT_TIMEOUT)
-        .map_err(|e| format!("退出客户端失败：{e}"))?;
+    let graceful = match client_control::quit(client_control::QUIT_TIMEOUT) {
+        Ok(g) => g,
+        Err(e) => {
+            // 客户端可能根本没退出：此时什么都没改，不需要恢复文件。
+            let note = if client_control::is_running() {
+                String::new()
+            } else {
+                let _ = client_control::start(exe);
+                "；已重新启动客户端".to_string()
+            };
+            return Err(format!("退出客户端失败：{e}{note}"));
+        }
+    };
     if !graceful {
         report("客户端未正常退出，已强制结束");
     }
 
     report("正在写入凭据…");
-    crate::switch_engine::apply(target, at_rest, auth_path, backup_dir, false)
-        .map_err(|e| format!("写入凭据失败：{e}"))?;
+    if let Err(e) = crate::switch_engine::apply(target, at_rest, auth_path, backup_dir, false) {
+        let note = rollback(backups, &mut report);
+        return Err(format!("写入凭据失败：{e:#}；{note}"));
+    }
 
     report("正在同步任务到当前账号…");
-    crate::task_unify::unify(db, ownership_path, &target.uid, backup_dir, false)
-        .map_err(|e| format!("任务归集失败：{e}"))?;
+    if let Err(e) = crate::task_unify::unify_with_backups(db, ownership_path, &target.uid, backups) {
+        let note = rollback(backups, &mut report);
+        return Err(format!("任务归集失败：{e:#}；{note}"));
+    }
 
     report("正在启动客户端…");
-    client_control::start(exe).map_err(|e| format!("启动客户端失败：{e}"))?;
+    if let Err(e) = client_control::start(exe) {
+        let note = rollback(backups, &mut report);
+        return Err(format!("启动客户端失败：{e}；{note}"));
+    }
 
     report("等待客户端启动…");
     let ok = client_control::wait_started(client_control::START_TIMEOUT);
@@ -343,5 +461,61 @@ mod tests {
 
         let picked = pick_next(&accounts, &state, "cur", 1000, &limited).unwrap();
         assert_eq!(picked.uid, "b", "被限流的账号要跳过");
+    }
+
+    #[test]
+    fn backups_restore_credentials_database_and_ownership() {
+        let root = std::env::temp_dir().join(format!("hub-switch-backups-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let db = root.join("workbuddy.db");
+        {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL);
+                 INSERT INTO sessions VALUES ('s1','uid_old');",
+            )
+            .unwrap();
+        }
+        let own_path = root.join("ownership.json");
+        fs::write(&own_path, r#"{"version":1,"unified_to":null,"sessions":{},"updated_at":0}"#).unwrap();
+        let auth = root.join("workbuddy-desktop.info");
+        fs::write(&auth, r#"{"account":{"uid":"uid_old"}}"#).unwrap();
+
+        // 调整时间让备份时间戳不同，避免与本次测试中其它调用撞名（同分钟会重名覆盖）。
+        let backups_dir = root.join("backups");
+        let mut backups = SwitchBackups {
+            auth: Some(backup_auth(&auth, &backups_dir).unwrap()),
+            db: Some(crate::task_unify::backup_db(&db, &backups_dir).unwrap()),
+            ownership_previous: fs::read(&own_path).ok(),
+        };
+        let original_owner_bytes = fs::read(&own_path).unwrap();
+
+        // 模拟：凭据已换、数据库归属已改、归属表已重写。
+        fs::write(&auth, r#"{"account":{"uid":"uid_new"}}"#).unwrap();
+        {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.execute("UPDATE sessions SET user_id='uid_new'", []).unwrap();
+        }
+        fs::write(&own_path, r#"{"version":1,"unified_to":"uid_new","sessions":{"s1":"uid_old"},"updated_at":1}"#).unwrap();
+
+        // 回滚原语：任意一步失败后这些备份能把三者都恢复。
+        backups.rollback_db_only(&db, &own_path).unwrap();
+        let c = rusqlite::Connection::open(&db).unwrap();
+        let owner: String = c
+            .query_row("SELECT user_id FROM sessions WHERE id='s1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(owner, "uid_old", "数据库归属必须恢复");
+        assert_eq!(fs::read(&own_path).unwrap(), original_owner_bytes, "归属表必须恢复原文");
+        crate::switch_engine::rollback(backups.auth.as_ref().unwrap(), &auth).unwrap();
+        assert_eq!(fs::read_to_string(&auth).unwrap(), r#"{"account":{"uid":"uid_old"}}"#, "凭据必须恢复");
+
+        // 归集前不存在 ownership 的情况：回滚后应删除这个新生成的文件。
+        fs::remove_file(&own_path).unwrap();
+        backups.ownership_previous = None;
+        fs::write(&own_path, "{}").unwrap();
+        backups.rollback_db_only(&db, &own_path).unwrap();
+        assert!(!own_path.exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }
