@@ -144,7 +144,7 @@ original owners in the `spaces` section of `ownership.json` (rollback restores b
 without the table are skipped). Measured preconditions:
 
 - All 18 sessions are `transport='local'` — nothing is uploaded, so a rewrite is not overwritten
-- No triggers, no views, no foreign keys reference `sessions`
+- No triggers or views reference `sessions`; foreign keys are allowed only when they do not reference the rewritten `user_id` column (5.13.x's `session_model_switch_events.session_id → sessions.id` is safe)
 - All four indexes involving `user_id` are partial: `WHERE transport='cloud'`
 
 ```bash

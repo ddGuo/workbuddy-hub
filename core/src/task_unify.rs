@@ -187,8 +187,10 @@ fn read_spaces(conn: &Connection) -> Result<Vec<(String, String)>> {
 
 /// 数据库里可能导致归集不安全的既有结构。
 ///
-/// 作者实测的客户端没有触发器/视图/外键引用 `sessions`；这条前提不能假设在
-/// 所有用户和未来版本上都成立，所以写入前主动检查，命中就拒绝真实归集。
+/// 写入前主动检查触发器、视图和外键，命中就拒绝真实归集。
+/// 外键只看它引用的那一列：客户端 5.13.x 的 `session_model_switch_events.session_id`
+/// 引用 `sessions.id`，归集改的是 `user_id`、不会碰 `id`，这类外键是安全的；
+/// 只有引用的正是会被改写的 `user_id` 列时才会拦截。
 fn structural_blockers(conn: &Connection) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut stmt = conn.prepare(
@@ -222,15 +224,48 @@ fn structural_blockers(conn: &Connection) -> Result<Vec<String>> {
     for table in table_names {
         let fk_sql = format!("PRAGMA foreign_key_list({})", table.replace('"', "\"\""));
         let Ok(mut fk_stmt) = conn.prepare(&fk_sql) else { continue };
-        let Ok(fks) = fk_stmt.query_map([], |r| r.get::<_, String>(2)) else { continue };
-        for target in fks.flatten() {
+        let Ok(fks) = fk_stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        }) else {
+            continue;
+        };
+        for fk in fks.flatten() {
+            let (target, from, to) = fk;
             let t = target.to_lowercase();
-            if t == "sessions" || t == "spaces" {
-                out.push(format!("表 {table} 有外键指向 {target}，归集会改动被引用的归属列"));
+            if t != "sessions" && t != "spaces" {
+                continue;
+            }
+            let hits_owner_column = match to {
+                Some(col) => col.eq_ignore_ascii_case("user_id"),
+                None => primary_key_has_user_id(conn, &target)?,
+            };
+            if hits_owner_column {
+                out.push(format!(
+                    "表 {table} 有外键（{from} → {target}.user_id）引用归集要改写的归属列"
+                ));
             }
         }
     }
     Ok(out)
+}
+
+/// 省略父列名时 SQLite 外键指向父表主键；只有主键包含 `user_id` 才需要拦。
+fn primary_key_has_user_id(conn: &Connection, table: &str) -> Result<bool> {
+    let sql = format!("PRAGMA table_info({})", table.replace('"', "\"\""));
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        let pk: i64 = row.get(5)?;
+        if pk > 0 && name.eq_ignore_ascii_case("user_id") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// 只读列出会话/分组上的索引，写进报告帮助确认局部索引不影响 local 行。
@@ -798,6 +833,76 @@ mod tests {
             .query_row("SELECT user_id FROM sessions WHERE id='s1'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(owner, "uid_a", "被拒绝时数据库不应有任何改动");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn allows_fk_to_sessions_id_but_still_checks_the_referenced_column() {
+        // 客户端 5.13.x 实际结构：session_model_switch_events.session_id -> sessions.id。
+        // 归集改 user_id、不改 id，这条外键不会被触发，不能因此拒绝切号。
+        let root = temp_root("fk-sessions-id");
+        let db = root.join("workbuddy.db");
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, transport TEXT);
+                 CREATE TABLE session_model_switch_events (
+                     id TEXT PRIMARY KEY,
+                     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                     user_id TEXT NOT NULL
+                 );
+                 INSERT INTO sessions VALUES ('s1','uid_a','local'),('s2','uid_b','local');
+                 INSERT INTO session_model_switch_events VALUES ('e1','s1','uid_a');",
+            )
+            .unwrap();
+        }
+        let own_path = root.join("ownership.json");
+        let backups = root.join("backups");
+        let p = plan(&db, &Ownership::load(&own_path).unwrap(), "uid_new").unwrap();
+        assert!(p.blockers.is_empty(), "引用 sessions.id 的外键不应阻塞：{:?}", p.blockers);
+        let r = unify(&db, &own_path, "uid_new", &backups, false).unwrap();
+        assert_eq!(r.updated_rows, 2);
+        let c = Connection::open(&db).unwrap();
+        let distinct: i64 = c
+            .query_row("SELECT COUNT(DISTINCT user_id) FROM sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(distinct, 1);
+        let mut fk = c.prepare("PRAGMA foreign_key_check").unwrap();
+        let violations = fk
+            .query_map([], |_| Ok(()))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(violations.is_empty(), "归集后外键约束仍然必须成立");
+        let child: String = c
+            .query_row("SELECT session_id FROM session_model_switch_events WHERE id='e1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(child, "s1");
+        let _ = fs::remove_dir_all(&root);
+
+        // 真正引用被改写列的外键仍然必须拦下。
+        let root = temp_root("fk-owner-column");
+        let db = root.join("workbuddy.db");
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL UNIQUE);
+                 CREATE TABLE audit_owner (uid TEXT REFERENCES sessions(user_id) ON UPDATE CASCADE);
+                 INSERT INTO sessions VALUES ('s1','uid_a');
+                 INSERT INTO audit_owner VALUES ('uid_a');",
+            )
+            .unwrap();
+        }
+        let own_path = root.join("ownership.json");
+        let p = plan(&db, &Ownership::load(&own_path).unwrap(), "uid_new").unwrap();
+        assert!(p.blockers.iter().any(|b| b.contains("user_id")), "{:?}", p.blockers);
+        let err = unify(&db, &own_path, "uid_new", &root.join("backups"), false).unwrap_err();
+        assert!(err.to_string().contains("外键"), "{err}");
+        let c = Connection::open(&db).unwrap();
+        let owner: String = c
+            .query_row("SELECT user_id FROM sessions WHERE id='s1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(owner, "uid_a", "被拒绝时不能改数据");
         let _ = fs::remove_dir_all(&root);
     }
 

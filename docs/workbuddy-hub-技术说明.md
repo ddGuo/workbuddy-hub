@@ -170,8 +170,10 @@ hub checkin                # 逐账号签到
 - 归集会改写 `sessions.user_id`，但保留原始归属表，随时可回滚。
 - 所有写操作前自动备份：凭据 `.info`、数据库用 SQLite 在线备份（含 WAL）、`ownership.json`；
   切号/归集的凭据、数据库、归属表任一步失败自动按备份回滚并重启原账号客户端。
-- 归集只改写 `COALESCE(transport,'local')='local'` 的本地行；发现引用会话/分组的触发器、视图、外键时
-  拒绝真实归集，不做未验证的写入。`ownership.json` 损坏时报错保留，不静默变空。
+- 归集只改写 `COALESCE(transport,'local')='local'` 的本地行；发现引用会话/分组的触发器、视图，
+  或有外键引用将要改写的 `user_id` 列时拒绝真实归集，不做未验证的写入（只引用 `id` 的外键安全，
+  例如 5.13.x 的 `session_model_switch_events.session_id → sessions.id`）。
+  `ownership.json` 损坏时报错保留，不静默变空。
 - 带 token 的外发请求只发往账号自己的 domain：签到、积分、资料、登录预检与可选的限流主动探测。
   token 不写日志、不落临时文件（curl 配置走 stdin）；检查更新访问 GitHub API/网页。
 - 导出文件 KDF 为 PBKDF2-HMAC-SHA256 600,000 次 + AES-256-GCM（v0.1.32 起；旧文件按其 `iterations` 字段仍可打开）。
