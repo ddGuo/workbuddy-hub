@@ -108,7 +108,8 @@ export async function switchPlan(target: string): Promise<SwitchPlan> {
 }
 
 export async function switchApply(target: string): Promise<string> {
-  if (!isTauri) return `（预览模式）已模拟切换到 ${target.slice(0, 8)}`;
+  if (!isTauri)
+    return `（预览模式）已模拟切换到 ${target.slice(0, 8)}，客户端正在重启；请等待约 20 秒让任务和上下文完成同步。`;
   return invoke<string>('switch_apply', { target });
 }
 

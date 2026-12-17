@@ -1351,7 +1351,9 @@ fn switch_apply_blocking(app: &tauri::AppHandle, target: &str) -> Result<String,
         Ok(()) => {
             // 切号成功：目标账号已有的旧的「登录失效」显示标记不再可信，清掉。
             clear_stale_auth_marks(account.uid.as_str());
-            Ok(format!("已切换到 {short}，任务已归集。客户端正在重启。"))
+            Ok(format!(
+                "已切换到 {short}，任务与分组已归集。客户端正在重启，请等待约 20 秒让任务和上下文完成同步。"
+            ))
         }
         Err(e) => Err(e),
     }

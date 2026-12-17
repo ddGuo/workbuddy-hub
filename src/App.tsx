@@ -58,6 +58,39 @@ import type {
 
 const fmtInt = (n: number) => Math.round(n).toLocaleString('zh-CN');
 
+/** 切号重启客户端后，建议等待任务与上下文同步的时长（秒）。 */
+const SYNC_WAIT_SECONDS = 20;
+
+/** 切换账号相关弹窗里的醒目提示：重启 WorkBuddy 后要等约 20 秒同步任务和上下文。 */
+function SyncWaitNotice({ compact = false }: { compact?: boolean }) {
+  return (
+    <div className={`sync-wait-card${compact ? ' compact' : ''}`} role="note">
+      <span className="sync-wait-icon" aria-hidden="true">
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <circle cx="12" cy="12" r="8.5" />
+          <path d="M12 7.5v5l3.2 1.9" />
+        </svg>
+      </span>
+      <div className="sync-wait-copy">
+        <strong>
+          重启后请等待约 <em>{SYNC_WAIT_SECONDS} 秒</em>
+        </strong>
+        <p>
+          hub 重启 WorkBuddy 后，需要约 {SYNC_WAIT_SECONDS} 秒让任务和上下文完成同步。
+          请稍候，等同步完成后再继续操作。
+        </p>
+      </div>
+    </div>
+  );
+}
+
 /** 客户端重启时会短暂锁库，读失败了退避重试几次 */
 async function retryRead<T>(fn: () => Promise<T>, times = 4, wait = 500): Promise<T | null> {
   for (let i = 0; i < times; i += 1) {
@@ -167,6 +200,13 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState('');
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  // 切号成功、客户端重启后：在任务区保留一条醒目的 20 秒同步等待提示（带倒计时）。
+  const [syncNotice, setSyncNotice] = useState<{ target: string; until: number } | null>(() => {
+    if (isTauri) return null;
+    if (new URLSearchParams(window.location.search).get('switched') !== '1') return null;
+    return { target: '138****0001', until: Date.now() + SYNC_WAIT_SECONDS * 1000 };
+  });
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const [detail, setDetail] = useState<TaskRow | null>(null);
   const [limits, setLimits] = useState<LimitSignal[]>([]);
   const [limitMuted, setLimitMuted] = useState(false);
@@ -409,6 +449,18 @@ export default function App() {
 
   useEffect(() => {
     void load();
+    // 浏览器预览用：?switch=1 直接展示切号确认弹窗（带 20 秒同步等待提示）
+    if (!isTauri && new URLSearchParams(window.location.search).get('switch') === '1') {
+      void (async () => {
+        try {
+          const uid = '128a8f9c-9167-46e5-86e7-a61fa5e766ce';
+          const [sp, up] = await Promise.all([switchPlan(uid), unifyPlan(uid)]);
+          setDialog({ kind: 'switch', target: uid, targetShort: '138****0001', switchPlan: sp, unifyPlan: up });
+        } catch {
+          /* 预览失败不影响页面 */
+        }
+      })();
+    }
   }, []);
 
   // 客户端同步任务是异步的：切号/登录后本地库会晚几秒才有数据。
@@ -471,6 +523,26 @@ export default function App() {
     const id = window.setTimeout(() => setToast(null), 6000);
     return () => window.clearTimeout(id);
   }, [toast]);
+
+  // 切号完成后的 20 秒同步等待提示：每秒刷新倒计时，到点自动收起。
+  useEffect(() => {
+    if (!syncNotice) return;
+    const tick = () => setNowTick(Date.now());
+    tick();
+    const id = window.setInterval(tick, 1000);
+    const left = Math.max(0, syncNotice.until - Date.now());
+    const done = window.setTimeout(() => setSyncNotice(null), left + 50);
+    return () => {
+      window.clearInterval(id);
+      window.clearTimeout(done);
+    };
+  }, [syncNotice]);
+
+  /** 切号成功后的统一收尾：把 20 秒同步等待提示挂出来。 */
+  function showSyncNotice(targetLabel: string) {
+    setNowTick(Date.now());
+    setSyncNotice({ target: targetLabel, until: Date.now() + SYNC_WAIT_SECONDS * 1000 });
+  }
 
   // 自定义标题栏：跟随窗口的还原/最大化状态换图标
   useEffect(() => {
@@ -738,6 +810,7 @@ export default function App() {
     setProgress('准备中…');
     try {
       const msg = await switchApply(uid);
+      showSyncNotice(labelOf(uid));
       setToast({ kind: 'ok', text: msg });
       await new Promise((r) => setTimeout(r, 1200));
       await load();
@@ -975,6 +1048,7 @@ export default function App() {
     try {
       if (dialog.kind === 'switch') {
         const msg = await switchApply(dialog.target);
+        showSyncNotice(dialog.targetShort);
         setToast({ kind: 'ok', text: msg });
       } else {
         const r = await unifyApply(dialog.target);
@@ -1010,6 +1084,7 @@ export default function App() {
 
   const sp = dialog?.switchPlan;
   const up = dialog?.unifyPlan;
+  const syncWaitLeft = syncNotice ? Math.max(0, Math.ceil((syncNotice.until - nowTick) / 1000)) : 0;
   const checkinPct = checkinStats.total
     ? Math.round((checkinStats.done / checkinStats.total) * 100)
     : 0;
@@ -1564,6 +1639,41 @@ export default function App() {
           <div className="stream">
             {error && <div className="error">读取失败：{error}</div>}
 
+            {syncNotice && (
+              <div className="sync-wait-banner" role="status">
+                <span className="sync-wait-icon" aria-hidden="true">
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <circle cx="12" cy="12" r="8.5" />
+                    <path d="M12 7.5v5l3.2 1.9" />
+                  </svg>
+                </span>
+                <div className="sync-wait-copy">
+                  <strong>
+                    已切换到 {syncNotice.target} · 正在等待任务与上下文同步
+                    {syncWaitLeft > 0 ? `（约 ${syncWaitLeft} 秒）` : ''}
+                  </strong>
+                  <p>
+                    hub 重启 WorkBuddy 后需要约 {SYNC_WAIT_SECONDS} 秒完成同步，请耐心等待；
+                    这段时间任务列表和上下文可能还没更新，不要重复切换或关闭客户端。
+                  </p>
+                </div>
+                <button
+                  className="mini sync-wait-close"
+                  onClick={() => setSyncNotice(null)}
+                  title="提前关闭等待提示"
+                >
+                  知道了
+                </button>
+              </div>
+            )}
+
             {activeLimit && !limitMuted && (
               <div className="limit-banner">
                 <div className="limit-main">
@@ -1739,9 +1849,10 @@ export default function App() {
                 <div className="switch-spinner" />
                 <p className="switch-step">{progress || '正在切换…'}</p>
                 <p className="switch-hint">
-                  切换到 {quickSwitching}，客户端会关闭并重新打开，约 10 秒。
+                  正在切换到 {quickSwitching}，客户端会关闭并重新打开。
                 </p>
               </div>
+              <SyncWaitNotice compact />
             </div>
           </div>
         </div>
@@ -1894,15 +2005,17 @@ export default function App() {
 
             <div className="modal-body">
               {busy && dialog.kind === 'switch' ? (
-                <div className="switching">
-                  <div className="switch-spinner" />
-                  <p className="switch-step">{progress || '正在切换…'}</p>
-                  <p className="switch-hint">
-                    客户端会关闭并重新打开，约 10 秒。过程中请勿关闭本窗口。
-                  </p>
-                </div>
+                <>
+                  <div className="switching">
+                    <div className="switch-spinner" />
+                    <p className="switch-step">{progress || '正在切换…'}</p>
+                    <p className="switch-hint">客户端会关闭并重新打开，过程中请勿关闭本窗口。</p>
+                  </div>
+                  <SyncWaitNotice compact />
+                </>
               ) : (
                 <>
+                  {dialog.kind === 'switch' && <SyncWaitNotice />}
                   {dialog.kind === 'switch' && sp && (
                     <>
                       <div className="kv">
@@ -1966,7 +2079,7 @@ export default function App() {
 
                   <div className="modal-note">
                     {dialog.kind === 'switch'
-                      ? '操作会退出并重启 WorkBuddy 客户端，约 10 秒。凭据与数据库都会先备份。'
+                      ? `操作会退出并重启 WorkBuddy 客户端；重启后需等待约 ${SYNC_WAIT_SECONDS} 秒同步任务和上下文。凭据与数据库都会先备份。`
                       : '操作只改数据库中的任务与分组归属，不会重启客户端；重启后生效。写库前会自动快照。'}
                   </div>
                 </>

@@ -131,6 +131,10 @@ Four steps, in this order:
 3. **Unify tasks** — point `sessions.user_id` and group `spaces.user_id` at the target account
 4. **Start the client** and wait until the process really exists
 
+After the restart, wait about **20 seconds** for WorkBuddy to reload tasks and context (the first launch
+can be slower; do not switch again immediately). The hub UI shows a prominent notice with a countdown in the
+switch confirmation dialog, during the switch, and at the top of the task list afterwards.
+
 Both the credential file and the database are backed up first, and any failure rolls back. The
 client holds a single-instance lock (`app/lockfile`), so a hot switch is not possible.
 
