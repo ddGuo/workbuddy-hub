@@ -26,6 +26,10 @@ import {
   listTasks,
   openClient,
   openFolder,
+  oauthCancel,
+  oauthOpen,
+  oauthPoll,
+  oauthStart,
   probe,
   profilesOverview,
   scanLimits,
@@ -243,6 +247,13 @@ export default function App() {
     return { uid: '4dba68a4-797f-4a97-a7e0-a23b261a3d48', short_uid: '4dba68a4' };
   });
   const [delBusy, setDelBusy] = useState(false);
+  const [oauthLogin, setOauthLogin] = useState<{
+    loginId: string;
+    url: string;
+    expiresAt: number;
+    error: string | null;
+    busy: boolean;
+  } | null>(null);
   const [credModal, setCredModal] = useState<{
     mode: 'export' | 'import';
     path: string;
@@ -467,6 +478,104 @@ export default function App() {
     }
     void loadSecondary(seq);
   }
+
+  /** 无感登录：走官方 OAuth state，不经过客户端的「登录其他账号」，不注销旧号。 */
+  async function startOAuthLogin() {
+    setOauthLogin({ loginId: '', url: '', expiresAt: 0, error: null, busy: true });
+    try {
+      const r = await oauthStart();
+      setOauthLogin({
+        loginId: r.login_id,
+        url: r.verification_uri,
+        expiresAt: Date.now() + r.expires_in * 1000,
+        error: null,
+        busy: false,
+      });
+    } catch (e) {
+      setOauthLogin(null);
+      setToast({ kind: 'err', text: describeError(e).text });
+    }
+  }
+
+  async function cancelOAuthLogin() {
+    const cur = oauthLogin;
+    setOauthLogin(null);
+    if (cur?.loginId) {
+      try {
+        await oauthCancel(cur.loginId);
+      } catch {
+        /* 本地状态已清，忽略 */
+      }
+    }
+  }
+
+  async function reopenOAuthPage() {
+    if (!oauthLogin?.loginId) return;
+    try {
+      await oauthOpen(oauthLogin.loginId);
+    } catch (e) {
+      setToast({ kind: 'err', text: describeError(e).text });
+    }
+  }
+
+  // 无感登录轮询：浏览器完成授权后自动入账号库，不修改当前 WorkBuddy 登录。
+  useEffect(() => {
+    if (!oauthLogin || oauthLogin.busy || oauthLogin.error) return;
+    const { loginId, expiresAt } = oauthLogin;
+    let cancelled = false;
+    let timer = 0;
+    let failures = 0;
+    const tick = async () => {
+      if (cancelled) return;
+      if (Date.now() > expiresAt) {
+        setOauthLogin((prev) =>
+          prev && prev.loginId === loginId
+            ? { ...prev, error: '登录已超时，请关闭后重新点击「登录新账号」' }
+            : prev,
+        );
+        return;
+      }
+      try {
+        const r = await oauthPoll(loginId);
+        if (cancelled) return;
+        failures = 0;
+        if (r.status === 'done' && r.account) {
+          const a = r.account;
+          const name = a.label || a.nickname || a.uid.slice(0, 8);
+          setOauthLogin(null);
+          setToast({
+            kind: 'ok',
+            text: `已添加账号 ${name}，可点「切换」使用${a.warning ? `（${a.warning}）` : ''}`,
+          });
+          await load();
+          return;
+        }
+        if (r.status === 'error') {
+          setOauthLogin((prev) =>
+            prev && prev.loginId === loginId ? { ...prev, error: r.error || '登录失败' } : prev,
+          );
+          return;
+        }
+        timer = window.setTimeout(() => void tick(), 1500);
+      } catch (e) {
+        failures += 1;
+        if (failures >= 5) {
+          setOauthLogin((prev) =>
+            prev && prev.loginId === loginId
+              ? { ...prev, error: describeError(e).text || '查询登录状态失败' }
+              : prev,
+          );
+          return;
+        }
+        timer = window.setTimeout(() => void tick(), 2000 + failures * 500);
+      }
+    };
+    timer = window.setTimeout(() => void tick(), 1200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [oauthLogin?.loginId, oauthLogin?.busy, oauthLogin?.error]);
 
   useEffect(() => {
     void load();
@@ -1297,6 +1406,15 @@ export default function App() {
             </span>
           </div>
 
+          <button
+            className="rail-toggle oauth-login"
+            onClick={() => void startOAuthLogin()}
+            disabled={!!oauthLogin || busy}
+            title="在浏览器里登录新账号；不退出当前账号，也不会注销其它账号的登录"
+          >
+            ＋ 登录新账号（无需退出当前）
+          </button>
+
           {!loggedIn && (
             <div className="rail-banner" role="status">
               <p>客户端未登录，请先在 WorkBuddy 客户端登录至少一个账号</p>
@@ -2114,6 +2232,63 @@ export default function App() {
               <button className="btn primary" onClick={() => void confirmDialog()} disabled={busy}>
                 {busy ? progress || '执行中…' : dialog.kind === 'switch' ? '确认切换' : '确认同步'}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {oauthLogin && (
+        <div className="modal-backdrop">
+          <div className="modal oauth-modal">
+            <div className="modal-head">
+              <h2>登录新账号</h2>
+              <p>无需退出当前 WorkBuddy，也不会注销其它账号</p>
+            </div>
+            <div className="modal-body">
+              {oauthLogin.error ? (
+                <p className="oauth-error">{oauthLogin.error}</p>
+              ) : (
+                <div className="switching">
+                  <div className="switch-spinner" />
+                  <p className="switch-step">
+                    {oauthLogin.busy ? '正在打开浏览器…' : '等待在浏览器中完成登录…'}
+                  </p>
+                  <p className="switch-hint">
+                    已打开 WorkBuddy 官方授权页。扫码或登录完成后，新账号会自动加入列表；当前账号的登录态保持不变。
+                  </p>
+                </div>
+              )}
+            </div>
+            <div className="modal-foot">
+              {oauthLogin.error ? (
+                <>
+                  <button className="btn" onClick={() => void cancelOAuthLogin()}>
+                    关闭
+                  </button>
+                  <button
+                    className="btn primary"
+                    onClick={() => {
+                      void cancelOAuthLogin();
+                      void startOAuthLogin();
+                    }}
+                  >
+                    重新登录
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button className="btn" onClick={() => void cancelOAuthLogin()}>
+                    取消
+                  </button>
+                  <button
+                    className="btn primary"
+                    onClick={() => void reopenOAuthPage()}
+                    disabled={oauthLogin.busy}
+                  >
+                    重新打开授权页
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>

@@ -40,6 +40,8 @@ Verified against 9 accounts: after unifying, the task list is complete and the c
 - **Zero-gap switching** — tasks survive the switch, conversations pick up where they left off
 - **Task overview** — cross-account list, status filters, search by title / path / account (`/` to focus), grouped by account or time (after unification, by original owner)
 - **Automatic account archive** — sign a new account into the client and hub saves it, no external tool needed
+- **No-logout new-account login** — “＋ 登录新账号（无需退出当前）” uses WorkBuddy's official OAuth state flow in the system browser and only adds the new account to hub's own library; it never touches the current login file and never calls `/v2/plugin/auth/logout`, so existing accounts' refresh tokens are not revoked
+- **Backup token keepalive** — once a day hub refreshes **non-current** accounts' tokens, re-encrypts them into the full account snapshot and updates the local vault; the current account is left to the official client, and switches wait for an in-flight refresh batch (no double refresh-token rotation)
 - **Account identity** — masked phone numbers (`199****9283`), check-in streak and **remaining credits**
 - **Credential export / import** — export the whole account library into one password-encrypted
   file (PBKDF2-HMAC-SHA256 + AES-256-GCM) and import it on another PC, where the tokens are
@@ -456,6 +458,14 @@ credits and the first minutes after switching still work, but the refresh token 
 reports `session_expired` and signs the client out. Hub's switch only copies stored credentials and cannot undo the server
 logout; the affected account has to sign in again. Keeping several long-lived switchable accounts requires avoiding this
 revoke flow.
+
+**How 0.1.37 solves it:** use **“＋ 登录新账号（无需退出当前）”** in the account rail. It runs the official OAuth state flow
+(the system browser opens for authorization), saves the new account only to hub's library, does not modify the current
+login file and never logs out the old session. Hub also keeps non-current backups fresh with a daily refresh (starting 20 s
+after launch, then checked every 30 minutes), stores the complete client auth document (`account`, `auth`, `accounts`,
+`allAccounts` and extra fields) instead of only five auth fields, never background-refreshes the current account, and waits
+for an in-flight refresh batch before switching. Accounts that were already revoked cannot be revived by a refresh — sign
+them in again through the new no-logout login instead of using WorkBuddy's “登录其他账号”.
 
 **The window is black with only a title bar.**
 Check the launch environment first: when started from a terminal that injects sandbox components,

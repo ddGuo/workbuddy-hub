@@ -217,18 +217,13 @@ pub fn save_current(auth_path: &Path, dir: &Path) -> Result<Option<String>> {
     let target = dir.join(format!("{uid}.json"));
     clear_deleted(dir, &uid);
 
-    // 令牌可能是明文，也可能是客户端自己的 $wbEncrypted 信封；
-    // 原样拷贝，读取时由 read_token 统一处理，不在这里解密。
-    let out = serde_json::json!({
-        "account": { "uid": uid },
-        "auth": {
-            "accessToken": auth.get("accessToken").cloned().unwrap_or(Value::Null),
-            "refreshToken": auth.get("refreshToken").cloned().unwrap_or(Value::Null),
-            "expiresAt": auth.get("expiresAt").cloned().unwrap_or(Value::Null),
-            "refreshExpiresAt": auth.get("refreshExpiresAt").cloned().unwrap_or(Value::Null),
-            "domain": auth.get("domain").cloned().unwrap_or(Value::Null),
-        }
-    });
+    // 完整保留客户端登录文档，不再只挑 5 个 auth 字段：
+    // - 原生账号的昵称/手机号字段；Tokens/Scope/SessionState 等后续客户端可能依赖的字段；
+    // - accounts / allAccounts 快照；
+    // - 刷新令牌后客户端写入的 lastRefreshTime 等元数据。
+    // 账号存档本来就是同一份凭据的本机副本（原样保留明文字段或 $wbEncrypted 信封），
+    // 读取时仍由 read_token 统一处理，不在这里解密。
+    let out = doc;
 
     if let Ok(old) = fs::read_to_string(&target) {
         if serde_json::from_str::<Value>(&old).map(|v| v == out).unwrap_or(false) {
@@ -248,6 +243,31 @@ pub fn save_current(auth_path: &Path, dir: &Path) -> Result<Option<String>> {
         return Err(e).with_context(|| format!("写入账号存档失败：{}", target.display()));
     }
     Ok(Some(uid))
+}
+
+/// 写入一份完整的账号登录快照（用于 OAuth 无感登录 / 凭据刷新等直接拿到 auth 文档的场景）。
+/// 会用 uid 作为规范文件名，并清掉「已删除」标记。
+pub fn save_snapshot(dir: &Path, uid: &str, doc: &Value) -> Result<()> {
+    let uid = uid.trim();
+    if uid.is_empty() {
+        bail!("账号 uid 为空，无法写入存档");
+    }
+    let got = doc
+        .get("account")
+        .and_then(|a| a.get("uid"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if got != uid {
+        bail!("凭据文档 account.uid（{got}）与目标 uid（{uid}）不一致");
+    }
+    fs::create_dir_all(dir)
+        .with_context(|| format!("创建账号库目录失败：{}", dir.display()))?;
+    clear_deleted(dir, uid);
+    let target = dir.join(format!("{uid}.json"));
+    let body = serde_json::to_vec_pretty(doc)?;
+    crate::fs_atomic::write_atomic(&target, &body)
+        .with_context(|| format!("写入账号存档失败：{}", target.display()))?;
+    Ok(())
 }
 
 /// 把旧版 DSH 账号库（`~/.dsh/workbuddy-accounts`）里**不存在于** hub 账号库的存档
@@ -514,6 +534,35 @@ mod tests {
 
         // 第二次不覆盖
         assert!(save_current(&auth, &dir).unwrap().is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keeps_full_client_snapshot_fields_and_clears_deleted_marker() {
+        let root = std::env::temp_dir().join(format!("hub-full-snapshot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let auth = root.join("workbuddy-desktop.info");
+        fs::write(
+            &auth,
+            serde_json::json!({
+                "account": { "uid": "abc-123", "nickname": "n", "displayName": "n" },
+                "auth": { "accessToken": "a", "refreshToken": "r", "scope": "openid offline_access", "lastRefreshTime": 99 },
+                "allAccounts": [{ "uid": "abc-123", "nickname": "n" }],
+                "schemaVersion": 7
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let dir = root.join("accounts");
+        assert_eq!(save_current(&auth, &dir).unwrap().as_deref(), Some("abc-123"));
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("abc-123.json")).unwrap()).unwrap();
+        assert_eq!(saved["account"]["displayName"], "n");
+        assert_eq!(saved["auth"]["scope"], "openid offline_access");
+        assert_eq!(saved["auth"]["lastRefreshTime"], 99);
+        assert_eq!(saved["allAccounts"][0]["uid"], "abc-123");
+        assert_eq!(saved["schemaVersion"], 7);
         let _ = fs::remove_dir_all(&root);
     }
 

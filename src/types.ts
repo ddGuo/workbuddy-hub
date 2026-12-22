@@ -225,3 +225,22 @@ export interface UpdateInfo {
   /** 检查失败的原因；有值时 latest 为空、has_update 为 false */
   error: string;
 }
+
+export interface OAuthStartOut {
+  login_id: string;
+  verification_uri: string;
+  expires_in: number;
+}
+
+export interface OAuthAdded {
+  uid: string;
+  nickname: string;
+  label: string;
+  warning: string | null;
+}
+
+export interface OAuthPollOut {
+  status: 'pending' | 'done' | 'error';
+  account: OAuthAdded | null;
+  error: string | null;
+}

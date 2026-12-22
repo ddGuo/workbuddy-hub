@@ -7,6 +7,8 @@ import type {
   CheckinRecord,
   CheckinStore,
   LimitSignal,
+  OAuthPollOut,
+  OAuthStartOut,
   UpdateInfo,
   Ownership,
   Probe,
@@ -453,4 +455,24 @@ export async function profilesOverview(): Promise<ProfileStore> {
 export async function profilesRefresh(force = false): Promise<ProfileStore> {
   if (!isTauri) return MOCK_PROFILES;
   return invoke<ProfileStore>('profiles_refresh', { force });
+}
+
+export async function oauthStart(): Promise<OAuthStartOut> {
+  if (!isTauri) throw new Error('浏览器预览不支持无感登录');
+  return invoke<OAuthStartOut>('oauth_start');
+}
+
+export async function oauthPoll(loginId: string): Promise<OAuthPollOut> {
+  if (!isTauri) throw new Error('浏览器预览不支持无感登录');
+  return invoke<OAuthPollOut>('oauth_poll', { loginId });
+}
+
+export async function oauthOpen(loginId: string): Promise<void> {
+  if (!isTauri) throw new Error('浏览器预览不支持无感登录');
+  return invoke<void>('oauth_open', { loginId });
+}
+
+export async function oauthCancel(loginId: string): Promise<void> {
+  if (!isTauri) return;
+  return invoke<void>('oauth_cancel', { loginId });
 }

@@ -2223,3 +2223,36 @@ input {
     width: 240px;
   }
 }
+
+/* ---------- 无感登录新账号 ---------- */
+
+.rail-toggle.oauth-login {
+  margin: 0 10px 8px;
+  border-style: solid;
+  color: var(--ink-2);
+}
+
+.rail-toggle.oauth-login:hover:not(:disabled) {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.rail-toggle.oauth-login:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.oauth-modal {
+  width: min(410px, calc(100vw - 40px));
+}
+
+.oauth-error {
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--err);
+  border-radius: 10px;
+  color: var(--err);
+  font-size: 12px;
+  line-height: 1.65;
+  word-break: break-word;
+}

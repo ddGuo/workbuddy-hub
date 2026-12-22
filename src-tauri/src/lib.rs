@@ -2,7 +2,7 @@ use hub_core::{
     account_store, auth_crypto::AtRestKey, auth_seen, checkin, client_compat, credit, daemon,
     model_probe, portable, profile, rate_limit, switch_engine, task_index, task_unify, transcript,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -98,6 +98,456 @@ fn auto_unify_after_login(
         .map_err(|e| e.to_string())
 }
 
+/// 无感登录（OAuth）状态：只存内存，10 分钟过期。
+#[derive(Clone)]
+struct OAuthPending {
+    login_id: String,
+    state: String,
+    auth_url: String,
+    expires_at: i64,
+}
+
+static OAUTH_PENDING: std::sync::Mutex<Option<OAuthPending>> = std::sync::Mutex::new(None);
+static OAUTH_POLL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+const OAUTH_TIMEOUT_SECS: i64 = 600;
+
+#[derive(Serialize, Clone)]
+pub struct OAuthStartOut {
+    pub login_id: String,
+    pub verification_uri: String,
+    pub expires_in: u64,
+}
+
+#[derive(Serialize, Clone)]
+pub struct OAuthAdded {
+    pub uid: String,
+    pub nickname: String,
+    pub label: String,
+    /// 非致命提醒（例如客户端未登录 / 无 at-rest 密钥）。
+    pub warning: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct OAuthPollOut {
+    /// pending | done | error
+    pub status: String,
+    pub account: Option<OAuthAdded>,
+    pub error: Option<String>,
+}
+
+fn open_browser_url(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败：{e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败：{e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败：{e}"))?;
+    }
+    Ok(())
+}
+
+fn validate_oauth_url(url: &str) -> Result<(), String> {
+    let u = url.trim();
+    let Some(rest) = u.strip_prefix("https://") else {
+        return Err("授权地址不是 HTTPS，已拒绝打开".into());
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    if host == "www.workbuddy.cn" || host == "workbuddy.cn" {
+        Ok(())
+    } else {
+        Err("授权地址不是 WorkBuddy 官方域名，已拒绝打开".into())
+    }
+}
+
+fn oauth_clear_pending(login_id: &str) {
+    let mut slot = OAUTH_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().map(|p| p.login_id == login_id).unwrap_or(false) {
+        *slot = None;
+    }
+}
+
+fn oauth_start_blocking() -> Result<OAuthStartOut, String> {
+    let started = hub_core::oauth_login::request_state().map_err(|e| e.to_string())?;
+    let url = started.auth_url.trim().to_string();
+    validate_oauth_url(&url)?;
+    let login_id = started.state.clone();
+    let now = hub_core::now_secs();
+    {
+        let mut slot = OAUTH_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(OAuthPending {
+            login_id: login_id.clone(),
+            state: started.state,
+            auth_url: url.clone(),
+            expires_at: now + OAUTH_TIMEOUT_SECS,
+        });
+    }
+    if let Err(e) = open_browser_url(&url) {
+        oauth_clear_pending(&login_id);
+        return Err(e);
+    }
+    Ok(OAuthStartOut {
+        login_id,
+        verification_uri: url,
+        expires_in: OAUTH_TIMEOUT_SECS as u64,
+    })
+}
+
+fn save_oauth_completion(
+    c: &hub_core::oauth_login::OAuthCompletion,
+) -> Result<OAuthAdded, String> {
+    let uid = c
+        .account
+        .get("uid")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "登录响应里没有账号 uid".to_string())?
+        .to_string();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_else(|_| hub_core::now_secs() * 1000);
+    let current_doc = client_compat::auth_file()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let mut doc = hub_core::oauth_login::build_auth_document(
+        &c.token,
+        &c.account,
+        c.snapshot.as_deref(),
+        current_doc.as_ref(),
+        now_ms,
+    );
+    let auth = doc.get("auth").cloned().unwrap_or(serde_json::Value::Null);
+    let access = auth
+        .get("accessToken")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let refresh = auth
+        .get("refreshToken")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let expires_at = auth
+        .get("expiresAt")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let refresh_expires_at = auth
+        .get("refreshExpiresAt")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let domain = auth
+        .get("domain")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let logged_in_now = client_compat::auth_file().is_some();
+
+    let mut warnings: Vec<String> = Vec::new();
+    match account_client_key_force() {
+        Some(key) => {
+            hub_core::oauth_login::encrypt_auth_document(&mut doc, &key)
+                .map_err(|e| format!("封装登录凭据失败：{e}"))?;
+        }
+        None => warnings.push("未取得客户端 at-rest 密钥，新账号已保存，但可能无法切号".into()),
+    }
+    let dir = client_compat::accounts_dir().map_err(|e| e.to_string())?;
+    hub_core::account_store::save_snapshot(&dir, &uid, &doc).map_err(|e| e.to_string())?;
+    if let Ok(hub) = client_compat::hub_dir() {
+        let profiles_path = hub.join("profiles.json");
+        if let Some(profile) = hub_core::oauth_login::profile_from_account(&c.account, hub_core::now_secs()) {
+            let _ = hub_core::profile::ProfileStore::update(&profiles_path, |store| {
+                store.profiles.insert(uid.clone(), profile);
+                Ok(())
+            });
+        }
+    }
+    if !access.is_empty() && !refresh.is_empty() {
+        let _ = hub_core::vault::put(hub_core::vault::VaultToken {
+            uid: uid.clone(),
+            domain,
+            expires_at: expires_at / 1000,
+            refresh_expires_at: refresh_expires_at / 1000,
+            access_token: access,
+            refresh_token: refresh,
+            saved_at: hub_core::now_secs(),
+        });
+    }
+    clear_stale_auth_marks(&uid);
+    if !logged_in_now {
+        warnings.push("客户端当前未登录，账号已加入列表；请先在 WorkBuddy 登录一次后再切换".into());
+    }
+    let nickname = c
+        .account
+        .get("nickname")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Ok(OAuthAdded {
+        label: account_label_for(&uid),
+        uid,
+        nickname,
+        warning: if warnings.is_empty() {
+            None
+        } else {
+            Some(warnings.join("；"))
+        },
+    })
+}
+
+fn oauth_poll_blocking(
+    app: &tauri::AppHandle,
+    login_id: &str,
+) -> Result<OAuthPollOut, String> {
+    use tauri::Emitter;
+    let _serial = OAUTH_POLL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let pending = {
+        let mut slot = OAUTH_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_ref() {
+            Some(p) if p.login_id == login_id => {
+                if hub_core::now_secs() > p.expires_at {
+                    *slot = None;
+                    return Err("登录请求已超时，请重新点击「登录新账号」".into());
+                }
+                p.clone()
+            }
+            _ => return Err("登录请求不存在或已过期，请重新点击「登录新账号」".into()),
+        }
+    };
+    match hub_core::oauth_login::poll_once(&pending.state) {
+        Err(e) => Err(format!("查询登录状态失败：{e}")),
+        Ok(hub_core::oauth_login::OAuthPoll::Pending) => Ok(OAuthPollOut {
+            status: "pending".into(),
+            account: None,
+            error: None,
+        }),
+        Ok(hub_core::oauth_login::OAuthPoll::Failed(msg)) => {
+            oauth_clear_pending(login_id);
+            Ok(OAuthPollOut {
+                status: "error".into(),
+                account: None,
+                error: Some(msg),
+            })
+        }
+        Ok(hub_core::oauth_login::OAuthPoll::Ready(c)) => match save_oauth_completion(&c) {
+            Ok(added) => {
+                oauth_clear_pending(login_id);
+                let _ = app.emit("accounts-updated", "");
+                Ok(OAuthPollOut {
+                    status: "done".into(),
+                    account: Some(added),
+                    error: None,
+                })
+            }
+            Err(e) => {
+                oauth_clear_pending(login_id);
+                Ok(OAuthPollOut {
+                    status: "error".into(),
+                    account: None,
+                    error: Some(format!("登录成功，但保存账号失败：{e}")),
+                })
+            }
+        },
+    }
+}
+
+#[tauri::command]
+async fn oauth_start() -> Result<OAuthStartOut, String> {
+    on_blocking(oauth_start_blocking).await
+}
+
+#[tauri::command]
+async fn oauth_poll(app: tauri::AppHandle, login_id: String) -> Result<OAuthPollOut, String> {
+    on_blocking(move || oauth_poll_blocking(&app, &login_id)).await
+}
+
+#[tauri::command]
+fn oauth_open(login_id: String) -> Result<(), String> {
+    let url = {
+        let slot = OAUTH_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_ref() {
+            Some(p) if p.login_id == login_id => p.auth_url.clone(),
+            _ => return Err("登录请求不存在或已过期".into()),
+        }
+    };
+    validate_oauth_url(&url)?;
+    open_browser_url(&url)
+}
+
+#[tauri::command]
+fn oauth_cancel(login_id: String) -> Result<(), String> {
+    oauth_clear_pending(&login_id);
+    Ok(())
+}
+
+/// 每日备份令牌保活的持久化状态（不含令牌本身）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct TokenRefreshRecord {
+    #[serde(default)]
+    day: String,
+    #[serde(default)]
+    at: i64,
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    error: String,
+    #[serde(default)]
+    expires_at: i64,
+    #[serde(default)]
+    refresh_expires_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct TokenRefreshState {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    accounts: std::collections::BTreeMap<String, TokenRefreshRecord>,
+}
+
+impl TokenRefreshState {
+    fn load(path: &std::path::Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Self>(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, path: &std::path::Path) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(body) = serde_json::to_string_pretty(self) {
+            let _ = hub_core::fs_atomic::write_atomic(path, body.as_bytes());
+        }
+    }
+}
+
+/// 每天一次：给**非当前账号**的备份刷新 refresh token，并加密写回账号存档。
+///
+/// 安全约束（WorkDaddy issue #23 的教训）：
+/// - 当前账号由官方客户端自己刷新，hub 绝不主动刷新它；
+/// - 切片前再看一眼当前 uid（用户可能在客户端里登录/切号）；
+/// - 批次进行期间置 TOKEN_REFRESH_RUNNING，switch 会等待批次结束再写当前账号；
+/// - 只在拿到客户端 at-rest 密钥（能重新封装）时执行；
+/// - 刷新失败不覆盖旧凭据，也不清掉旧令牌。
+fn token_keepalive_once(handle: &tauri::AppHandle) {
+    use tauri::Emitter;
+    let Ok(_guard) = BusyGuard::acquire(&TOKEN_REFRESH_RUNNING, "正在刷新其它账号的令牌") else {
+        return;
+    };
+    if SWITCH_RUNNING.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(key) = account_client_key() else {
+        return;
+    };
+    let Ok(dir) = client_compat::accounts_dir() else {
+        return;
+    };
+    let Ok(accounts) = account_store::load(&dir) else {
+        return;
+    };
+    let Ok(hub) = client_compat::hub_dir() else {
+        return;
+    };
+    let state_path = hub.join("token-refresh-state.json");
+    let mut state = TokenRefreshState::load(&state_path);
+    state.version = 1;
+    let now = hub_core::now_secs();
+    let today = hub_core::format_date(now);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_else(|_| now * 1000);
+    let current_uid = || {
+        client_compat::auth_file()
+            .and_then(|p| switch_engine::current_uid(&p).ok())
+            .filter(|u| !u.trim().is_empty())
+    };
+    let mut changed = false;
+    let mut any_ok = false;
+    let mut current = current_uid();
+    for a in &accounts {
+        if current.as_deref() == Some(a.uid.as_str()) {
+            continue;
+        }
+        let rec = state.accounts.get(&a.uid).cloned().unwrap_or_default();
+        if rec.ok && rec.day == today {
+            continue;
+        }
+        if !rec.ok && rec.at > 0 && now - rec.at < 6 * 3600 {
+            continue;
+        }
+        if a.refresh_expires_at <= now {
+            continue;
+        }
+        // 用户可能刚在客户端里登录了另一个账号：每次请求前重读当前 uid，
+        // 绝不刷新刚成为当前账号的那一份。
+        current = current_uid();
+        if current.as_deref() == Some(a.uid.as_str()) {
+            continue;
+        }
+        let short = &a.uid[..a.uid.len().min(8)];
+        match hub_core::token_refresh::refresh_account(a, &key, now_ms) {
+            Ok(r) => {
+                state.accounts.insert(
+                    a.uid.clone(),
+                    TokenRefreshRecord {
+                        day: today.clone(),
+                        at: now,
+                        ok: true,
+                        error: String::new(),
+                        expires_at: r.expires_at / 1000,
+                        refresh_expires_at: r.refresh_expires_at / 1000,
+                    },
+                );
+                changed = true;
+                any_ok = true;
+                clear_stale_auth_marks(&a.uid);
+                eprintln!("[token-keepalive] 已刷新备份账号 {short} 的令牌");
+            }
+            Err(e) => {
+                let msg: String = e.to_string().chars().take(200).collect();
+                state.accounts.insert(
+                    a.uid.clone(),
+                    TokenRefreshRecord {
+                        day: today.clone(),
+                        at: now,
+                        ok: false,
+                        error: msg.clone(),
+                        expires_at: a.expires_at,
+                        refresh_expires_at: a.refresh_expires_at,
+                    },
+                );
+                changed = true;
+                eprintln!("[token-keepalive] 刷新备份账号 {short} 失败：{msg}");
+            }
+        }
+    }
+    if changed {
+        state.save(&state_path);
+    }
+    if any_ok {
+        let _ = handle.emit("accounts-updated", "");
+    }
+}
+
 #[derive(Serialize)]
 pub struct ProbeOut {
     exe: Option<String>,
@@ -138,6 +588,9 @@ where
 }
 
 static SWITCH_RUNNING: AtomicBool = AtomicBool::new(false);
+/// 后台正在给非当前账号做 refresh token 保活。切号前必须等它结束，
+/// 避免刚写入的新当前账号同时又在本机被后台轮换。
+static TOKEN_REFRESH_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// 切号 / 归集互斥。Drop 释放，闭包 panic 也不会把锁留在手里。
 struct BusyGuard(&'static AtomicBool);
@@ -1302,6 +1755,19 @@ fn switch_apply_blocking(app: &tauri::AppHandle, target: &str) -> Result<String,
 
     let _guard = BusyGuard::acquire(&SWITCH_RUNNING, "正在切换账号，请稍候")?;
 
+    // WorkDaddy issue #23 的教训：切号（或刚切过去的官方客户端刷新）不能与
+    // hub 后台的 refresh token 轮换并发，否则同一枚 refresh token 被用两次，
+    // 后到者会被服务端判 revoked，工作区就掉登录了。后台批次最多通常几秒。
+    for _ in 0..300 {
+        if !TOKEN_REFRESH_RUNNING.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if TOKEN_REFRESH_RUNNING.load(Ordering::SeqCst) {
+        return Err("后台正在刷新其它账号的登录令牌，请稍候再试".into());
+    }
+
     let dir = client_compat::accounts_dir().map_err(|e| e.to_string())?;
     let accounts = account_store::load(&dir).map_err(|e| e.to_string())?;
     let account = match_account(&accounts, target)?;
@@ -1806,6 +2272,19 @@ pub fn run() {
                 });
             }
 
+            // 备份账号 refresh token 保活：启动 20 秒后跑一次，此后每 30 分钟检查
+            // 是否到了新的一天。只刷新非当前账号；当前账号交给官方客户端自己刷新。
+            {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(20));
+                    loop {
+                        token_keepalive_once(&handle);
+                        std::thread::sleep(std::time::Duration::from_secs(1800));
+                    }
+                });
+            }
+
             // 客户端登录新账号时自动存档：轮询凭据文件的 mtime，
             // 变化就把它写进 hub 自己的账号库，并通知前端刷新列表。
             //
@@ -2046,7 +2525,11 @@ pub fn run() {
             checkin_run,
             checkin_set_auto,
             profiles_overview,
-            profiles_refresh
+            profiles_refresh,
+            oauth_start,
+            oauth_poll,
+            oauth_open,
+            oauth_cancel
         ])
         .run(tauri::generate_context!())
         .expect("启动 Tauri 应用失败");
@@ -2078,6 +2561,25 @@ mod tests {
             "https://github.com/ddGuo/other/releases/latest",
         ] {
             assert!(validate_release_url(bad).is_err(), "应拒绝：{bad}");
+        }
+    }
+
+    #[test]
+    fn oauth_url_allows_only_workbuddy_https() {
+        for ok in [
+            "https://www.workbuddy.cn/login?platform=workbuddy&state=abc",
+            "https://workbuddy.cn/login/started?state=abc",
+        ] {
+            assert!(validate_oauth_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://www.workbuddy.cn/login",
+            "https://www.workbuddy.cn.evil.com/login",
+            "https://evil.com/https://www.workbuddy.cn/",
+            "javascript:alert(1)",
+            "",
+        ] {
+            assert!(validate_oauth_url(bad).is_err(), "应拒绝：{bad}");
         }
     }
 }
