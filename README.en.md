@@ -63,10 +63,11 @@ credential file and database: it puts an account's credentials back and points t
 the current account. Headers, UA, device fingerprint and signatures are the client's native ones —
 the server sees a normal account login.
 
-**Only two features call APIs directly: daily check-in and account profile.** Both use the
-account's own token against the official endpoints (check-in status + one claim per day; profile
-for nickname and phone number). Neither involves model requests, goes through a third party, or
-forges the client's anti-bot header. Beyond these two, hub sends nothing to the server.
+**Direct official account APIs:** daily check-in, credits, account profile, the no-logout new-account
+OAuth flow (request state, poll for the token/account snapshot, never call logout), daily token refresh
+for **non-current** backup accounts, and the explicit `probe-model` rate-limit probe. They use the
+account's own token against its own official host, never go through a third party, and do not forge the
+client's anti-bot header.
 
 **Read-only aggregation; writes are reversible.** The task list is filtered by `sessions.user_id`,
 so unification rewrites that field. Original ownership is stored in
