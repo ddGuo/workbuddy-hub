@@ -42,6 +42,7 @@ import { applyTheme, loadThemeMode, saveThemeMode, type ThemeMode } from './them
 import type {
   Account,
   AccountSummary,
+  AutoUnifyResult,
   CheckinStore,
   LimitSignal,
   Ownership,
@@ -348,6 +349,25 @@ export default function App() {
       // 不在这里全量刷新所有账号（每个账号一次网络请求，代价大）。
       creditsRefresh(changedUid ?? undefined).then(setCredits).catch(() => {});
     });
+    // 登录新账号成功后，后台会自动把本地任务归集到当前账号名下。
+    // 这里刷新任务列表/原始归属，并告诉用户自动同步完成了多少条。
+    const unAutoUnify = listen<AutoUnifyResult>('auto-unify', (e) => {
+      const r = e.payload;
+      if (r.ok) {
+        const parts: string[] = [];
+        if (r.updated_rows > 0 || r.updated_space_rows === 0) {
+          parts.push(`${r.updated_rows} 条任务`);
+        }
+        if (r.updated_space_rows > 0) parts.push(`${r.updated_space_rows} 个分组`);
+        setToast({
+          kind: 'ok',
+          text: `登录成功，已自动同步 ${parts.join('、')} 到 ${r.target_label || r.target_uid.slice(0, 8)}`,
+        });
+      } else {
+        setToast({ kind: 'err', text: `登录成功，但自动同步任务失败：${r.error || '未知错误'}` });
+      }
+      void load();
+    });
     // 后台签到/积分刷新完成后推一次整份记录
     const un5 = listen<CheckinStore>('checkin-updated', (e) => setCheckin(e.payload));
     const un6 = listen<CreditStore>('credits-updated', (e) => setCredits(e.payload));
@@ -379,6 +399,7 @@ export default function App() {
       void un3.then((f) => f());
       void un4.then((f) => f());
       void unAuth.then((f) => f());
+      void unAutoUnify.then((f) => f());
       void un5.then((f) => f());
       void un6.then((f) => f());
       void un7.then((f) => f());

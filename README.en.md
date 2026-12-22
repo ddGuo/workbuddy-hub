@@ -47,6 +47,7 @@ Verified against 9 accounts: after unifying, the task list is complete and the c
   **lose the password and it cannot be recovered**, so do not send it over public channels.
 - **One-click switch** — backup credentials and database → atomic write → unify → restart, automatic rollback on failure
 - **Task unification** — rewrites `sessions.user_id` and 5.13+ `spaces.user_id` so the native list shows all tasks and their groups; original ownership archived
+- **Auto-sync after login** — once the client signs in to a new account, hub automatically unifies local tasks and groups under it (no need to click “同步任务”); already-unified or empty cases are skipped quietly
 - **Rate-limit detection** — reads the raw 429 text, determines scope (single model vs. account quota) and reset time
 - **Task detail** — full conversation in a drawer; tool calls collapse to one line
 - **Daily check-in** — automatic across accounts, with streak days and failure reasons

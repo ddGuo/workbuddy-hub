@@ -63,6 +63,41 @@ pub struct SyncAccountsOut {
     imported: usize,
 }
 
+/// 登录新账号后自动归集的结果，发给界面显示一条 toast 并刷新任务列表。
+#[derive(Serialize, Clone)]
+pub struct AutoUnifyResult {
+    pub ok: bool,
+    pub target_uid: String,
+    pub target_label: String,
+    pub updated_rows: usize,
+    pub updated_space_rows: usize,
+    /// `ok = false` 时的失败原因；成功时为 null。
+    pub error: Option<String>,
+}
+
+fn account_label_for(uid: &str) -> String {
+    client_compat::hub_dir()
+        .ok()
+        .map(|d| profile::ProfileStore::load(&d.join("profiles.json")))
+        .and_then(|s| s.profiles.get(uid).map(|p| p.label().to_string()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| uid.chars().take(8).collect())
+}
+
+/// 客户端登录新账号成功后，把本地任务和分组自动归集到当前账号名下。
+///
+/// 已经归集过、没有可归集的本地会话或数据库还没建立时返回 `Ok(None)`，不打扰界面。
+/// 和手动切号/同步共用 `SWITCH_RUNNING`，由调用方先拿锁。
+fn auto_unify_after_login(
+    target_uid: &str,
+) -> Result<Option<task_unify::UnifyReport>, String> {
+    let db = db_path()?;
+    let (_, ownership_path, backup_dir) = daemon::hub_paths().map_err(|e| e.to_string())?;
+    task_unify::unify_after_login(&db, &ownership_path, target_uid, &backup_dir)
+        .map_err(|e| e.to_string())
+}
+
 #[derive(Serialize)]
 pub struct ProbeOut {
     exe: Option<String>,
@@ -1773,30 +1808,108 @@ pub fn run() {
 
             // 客户端登录新账号时自动存档：轮询凭据文件的 mtime，
             // 变化就把它写进 hub 自己的账号库，并通知前端刷新列表。
+            //
+            // 账号真的变了（登录了另一个账号，或退出后重新登录）时，再把本地任务和分组
+            // 自动归集到新账号名下，省掉用户还要再点一次「同步任务」。令牌刷新（uid 没变）
+            // 不触发，避免把用户手动做过的回滚又改回去。
             {
                 use tauri::Emitter;
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
-                    let mut last = None;
+                    let mut last_stamp = None;
+                    // 启动时以当前账号为基线：只对 hub 运行期间发生的登录/换号自动归集，
+                    // 这样重启 hub 不会把用户之前手动做的回滚又自动改回去。
+                    let mut last_uid = client_compat::auth_file()
+                        .and_then(|p| switch_engine::current_uid(&p).ok())
+                        .filter(|u| !u.trim().is_empty());
+                    let mut pending_login: Option<String> = None;
+                    let mut auto_attempts: u32 = 0;
+
                     loop {
-                        if let Some(auth) = client_compat::auth_file() {
-                            let stamp = std::fs::metadata(&auth)
-                                .and_then(|m| m.modified())
-                                .ok();
-                            if stamp.is_some() && stamp != last {
-                                if let Ok(dir) = client_compat::accounts_dir() {
-                                    if let Ok(Some(uid)) = account_store::save_current(&auth, &dir)
-                                    {
-                                        // 存档内容真的变了：令牌副本要同步为新值，
-                                        // 旧的「登录失效」标记要清掉，并通知前端立刻重读任务与状态。
-                                        seed_vault(&uid);
-                                        let _ = handle.emit("accounts-updated", uid.clone());
-                                        let _ = handle.emit("auth-changed", uid);
+                        match client_compat::auth_file() {
+                            Some(auth) => {
+                                let stamp = std::fs::metadata(&auth)
+                                    .and_then(|m| m.modified())
+                                    .ok();
+                                if stamp.is_some() && stamp != last_stamp {
+                                    if let Ok(dir) = client_compat::accounts_dir() {
+                                        if let Ok(Some(uid)) =
+                                            account_store::save_current(&auth, &dir)
+                                        {
+                                            // 存档内容真的变了：令牌副本要同步为新值，
+                                            // 旧的「登录失效」标记要清掉，并通知前端立刻重读任务与状态。
+                                            seed_vault(&uid);
+                                            let _ = handle.emit("accounts-updated", uid.clone());
+                                            let _ = handle.emit("auth-changed", uid);
+                                        }
                                     }
+                                    let now_uid = switch_engine::current_uid(&auth)
+                                        .ok()
+                                        .filter(|u| !u.trim().is_empty());
+                                    if let Some(uid) = &now_uid {
+                                        if last_uid.as_deref() != Some(uid.as_str()) {
+                                            pending_login = Some(uid.clone());
+                                            auto_attempts = 0;
+                                        }
+                                    }
+                                    last_uid = now_uid;
+                                    last_stamp = stamp;
                                 }
-                                last = stamp;
+                            }
+                            None => {
+                                // 退出登录（或凭据文件暂时不存在）：清掉基线，
+                                // 重新登录同一个账号也会被当作一次新的登录。
+                                last_uid = None;
+                                last_stamp = None;
                             }
                         }
+
+                        if let Some(uid) = pending_login.clone() {
+                            if let Ok(_guard) =
+                                BusyGuard::acquire(&SWITCH_RUNNING, "正在切换或同步，请稍候")
+                            {
+                                let label = account_label_for(&uid);
+                                match auto_unify_after_login(&uid) {
+                                    Ok(Some(report)) => {
+                                        pending_login = None;
+                                        let _ = handle.emit(
+                                            "auto-unify",
+                                            AutoUnifyResult {
+                                                ok: true,
+                                                target_uid: uid,
+                                                target_label: label,
+                                                updated_rows: report.updated_rows,
+                                                updated_space_rows: report.updated_space_rows,
+                                                error: None,
+                                            },
+                                        );
+                                    }
+                                    Ok(None) => {
+                                        pending_login = None;
+                                    }
+                                    Err(e) => {
+                                        auto_attempts += 1;
+                                        eprintln!("[auto-unify] 登录后自动同步任务失败：{e}");
+                                        // 登录刚完成时客户端可能还在写库/锁库，给两次重试机会。
+                                        if auto_attempts >= 3 {
+                                            pending_login = None;
+                                            let _ = handle.emit(
+                                                "auto-unify",
+                                                AutoUnifyResult {
+                                                    ok: false,
+                                                    target_uid: uid,
+                                                    target_label: label,
+                                                    updated_rows: 0,
+                                                    updated_space_rows: 0,
+                                                    error: Some(e),
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         std::thread::sleep(std::time::Duration::from_secs(10));
                     }
                 });

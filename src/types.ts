@@ -99,6 +99,16 @@ export interface LimitAlert {
   next_uid: string | null;
 }
 
+/** 登录成功后后台自动归集任务的结果（auto-unify 事件）。 */
+export interface AutoUnifyResult {
+  ok: boolean;
+  target_uid: string;
+  target_label: string;
+  updated_rows: number;
+  updated_space_rows: number;
+  error: string | null;
+}
+
 export interface ProbeResult {
   model: string;
   limited: boolean;

@@ -447,6 +447,37 @@ pub fn unify(
     unify_with_backups(db, ownership_path, target_uid, &backups)
 }
 
+/// 登录/换号后自动归集：只有确实有可归集内容时才写库。
+///
+/// 已经全部在当前账号名下、没有本地会话（例如全新库/只有云端会话）或库还不存在时
+/// 返回 `Ok(None)`，不算失败也不打扰界面；结构风险等真实错误仍向上返回。
+pub fn unify_after_login(
+    db: &Path,
+    ownership_path: &Path,
+    target_uid: &str,
+    backup_dir: &Path,
+) -> Result<Option<UnifyReport>> {
+    if !db.is_file() {
+        return Ok(None);
+    }
+    let ownership = Ownership::load(ownership_path)?;
+    let p = match plan(db, &ownership, target_uid) {
+        Ok(p) => p,
+        Err(e) if e.to_string().contains("没有任何会话记录") => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !p.blockers.is_empty() {
+        bail!(
+            "数据库结构不适合自动归集：{}（未改动任何数据）",
+            p.blockers.join("；")
+        );
+    }
+    if p.to_update == 0 && p.spaces_to_update == 0 {
+        return Ok(None);
+    }
+    unify(db, ownership_path, target_uid, backup_dir, false).map(Some)
+}
+
 /// 用调用方已做好的备份执行归集（切号编排在动手前统一做快照，避免重复备份）。
 ///
 /// - 拒绝真实写入结构性风险（触发器/视图/外键引用 sessions/spaces）；
@@ -765,6 +796,53 @@ mod tests {
             .query_row("SELECT COUNT(DISTINCT user_id) FROM sessions", [], |r| r.get(0))
             .unwrap();
         assert_eq!(distinct, 1);
+    }
+
+    #[test]
+    fn auto_unify_runs_on_login_and_is_noop_afterwards() {
+        let (db, own_path, backups) = db_with_spaces(
+            "auto-login",
+            &["uid_a", "uid_b", "uid_new"],
+            &["uid_a", "uid_new"],
+        );
+        let r = unify_after_login(&db, &own_path, "uid_new", &backups)
+            .unwrap()
+            .expect("登录到新账号应自动归集");
+        assert_eq!(r.updated_rows, 2);
+        assert_eq!(r.updated_space_rows, 1);
+
+        // 已归集到同一账号：不再写库，也不重复做备份
+        let second = unify_after_login(&db, &own_path, "uid_new", &backups).unwrap();
+        assert!(second.is_none(), "幂等：已经归集过应返回 None");
+        let backups_after_first = fs::read_dir(&backups).unwrap().count();
+        assert_eq!(backups_after_first, 1);
+        assert!(unify_after_login(&db, &own_path, "uid_new", &backups).unwrap().is_none());
+        assert_eq!(fs::read_dir(&backups).unwrap().count(), backups_after_first);
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[test]
+    fn auto_unify_without_local_sessions_is_noop() {
+        let (db, own_path, backups) = db_with_spaces("auto-empty", &[], &[]);
+        assert!(unify_after_login(&db, &own_path, "uid_new", &backups)
+            .unwrap()
+            .is_none());
+        assert!(!backups.exists(), "没有可归集内容不应做备份");
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[test]
+    fn auto_unify_already_unified_does_not_touch_db_or_backups() {
+        let (db, own_path, backups) = db_with_spaces(
+            "auto-same",
+            &["uid_new", "uid_new"],
+            &["uid_new"],
+        );
+        assert!(unify_after_login(&db, &own_path, "uid_new", &backups)
+            .unwrap()
+            .is_none());
+        assert!(!backups.exists(), "已全部在当前账号下不应备份");
+        let _ = fs::remove_dir_all(db.parent().unwrap());
     }
 
     #[test]
