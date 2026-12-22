@@ -526,6 +526,20 @@ hub 会在切换前先校验：**访问令牌还没到期却返回 401**（说�
 因此误拦了正常切号（失败已自动回滚，数据没有丢）。0.1.33 起按外键实际引用的列判断：只有引用将要改写的
 `user_id` 才拦截，引用 `id` 的外键放行；触发器、视图的检查不变。升级后正常切号即可。
 
+**0.1.35 切号后 WorkBuddy 仍显示已登录，但发消息报「服务出错了，请稍后重试 / 任务被中断」（10000）。**
+WorkBuddy 5.13.2 的 agent harness 会把 `account.displayName ?? enterpriseUserName ?? nickname` 交给 schema，要求是
+`string | null`。旧版 hub 切号时清掉了旧账号的 `nickname` / `phoneNumber`，但目标账号存档只留了 uid，没有新的
+`displayName`，字段变成 `undefined`：会话预热和第一次 `sendPrompt` 都报
+`SchemaError: Expected string | null at ["account"]["displayName"]`（界面上只显示 10000）。
+0.1.35 起切号会给 `account`、`accounts`、`allAccounts` 补上字符串 `displayName`：优先用 `profiles.json` 里的
+脱敏手机号/昵称，没有资料时退回 uid 前 8 位。升级后**重新切一次号**（当前凭据文件要经过一次新逻辑写入）即可恢复对话。
+
+**在 WorkBuddy 里连续「登录其他账号」后，切回旧号过一会儿就提示登录失效，其它号也可能迟早失效？**
+WorkBuddy 5.13.2 的「登录其他账号」成功后，会用旧会话的 refreshToken 调 `/v2/plugin/auth/logout` 撤销被替换的旧会话
+（`revokePreviousSession: true`）。旧账号的 access token 还没到期，所以 hub 的签到/积分和切过去后的短时间仍能工作；
+但 refresh token 已被服务端注销，一旦 WorkBuddy 触发续期就会确认 `session_expired` 并退出登录。hub 切号只是回写
+保存的凭据，绕不过服务端注销；被撤销的账号需要重新登录。要长期维护多个都可切换的号，需要避开这个 revoke 流程。
+
 **客户端更新后提示「客户端输出里找不到 JSON」。**
 新版客户端 `loggerGet()` 可能返回对象而不是字符串，旧代码用 `String(...)` 会得到
 `[object Object]`。0.1.11 改为：字符串原样输出、其它类型 `JSON.stringify`；解析端也兼容

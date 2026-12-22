@@ -157,7 +157,12 @@ pub fn apply(
     };
 
     // 4. 组装新文档：替换 auth、account 与会话快照，保留其余结构
-    let next = build_next(&current, target, &access_v, &refresh_v)?;
+    // WorkBuddy 5.13.2 的 agent harness 会用 account.displayName 做 schema 校验
+    // （string | null）。旧实现切号后只删掉旧账号的 nickname / phoneNumber，
+    // 目标账号又只剩 uid，导致 displayName 变成 undefined：账号看着没失效，
+    // 但发消息时预热/建会话直接报 SchemaError（界面显示 10000 / 任务被中断）。
+    let display_name = display_name_for(target);
+    let next = build_next(&current, target, &access_v, &refresh_v, &display_name)?;
     report.written_fields = vec![
         "auth.accessToken".into(),
         "auth.refreshToken".into(),
@@ -166,6 +171,7 @@ pub fn apply(
         "auth.lastRefreshTime".into(),
         "auth.domain".into(),
         "account.uid".into(),
+        "account.displayName".into(),
         "accounts / allAccounts".into(),
     ];
     steps.push("组装新凭据文档".into());
@@ -301,6 +307,7 @@ fn build_next(
     target: &crate::account_store::Account,
     access_token: &Value,
     refresh_token: &Value,
+    display_name: &str,
 ) -> Result<Value> {
     let mut next = current.clone();
     let auth = next
@@ -329,6 +336,9 @@ fn build_next(
         account.remove("nickname");
         account.remove("phoneNumber");
         account.remove("uin");
+        // 新账号必须带一个字符串 displayName：5.13.2 的 `toHarnessAccount` 把它交给
+        // schema 校验，缺失（undefined）会直接让发送消息失败。
+        account.insert("displayName".into(), json!(display_name));
     }
 
     // accounts / allAccounts 是客户端的会话快照，刷新会话时要求这里非空且
@@ -340,11 +350,45 @@ fn build_next(
                 first.remove("nickname");
                 first.remove("phoneNumber");
                 first.remove("uin");
+                first.insert("displayName".into(), json!(display_name));
             }
             arr.truncate(1);
         }
     }
     Ok(next)
+}
+
+/// 切号后的 `account.displayName`。
+///
+/// 优先用存档里还留着的显示名，其次用 hub 账号资料里的脱敏手机号/昵称
+/// （`profiles.json`，与界面显示一致），最后退回 uid 前 8 位，保证永远是字符串。
+fn display_name_for(target: &crate::account_store::Account) -> String {
+    let store = crate::client_compat::hub_dir()
+        .ok()
+        .map(|d| crate::profile::ProfileStore::load(&d.join("profiles.json")));
+    pick_display_name(target, store.as_ref())
+}
+
+fn pick_display_name(
+    target: &crate::account_store::Account,
+    profiles: Option<&crate::profile::ProfileStore>,
+) -> String {
+    if let Some(account) = target.doc.get("account") {
+        for key in ["displayName", "enterpriseUserName", "nickname"] {
+            if let Some(name) = account.get(key).and_then(Value::as_str).map(str::trim) {
+                if !name.is_empty() {
+                    return name.to_string();
+                }
+            }
+        }
+    }
+    if let Some(p) = profiles.and_then(|s| s.profiles.get(&target.uid)) {
+        let label = p.label().trim();
+        if !label.is_empty() {
+            return label.to_string();
+        }
+    }
+    target.uid.chars().take(8).collect()
 }
 
 #[cfg(test)]
@@ -375,16 +419,50 @@ mod tests {
             doc: Value::Null,
         };
 
-        let next = build_next(&current, &target, &json!("a"), &json!("r")).unwrap();
+        let next = build_next(&current, &target, &json!("a"), &json!("r"), "177****5326").unwrap();
         // 客户端是毫秒：写秒等于 1970 年过期
         assert_eq!(next["auth"]["expiresAt"], 1_795_082_450_000_i64);
         assert_eq!(next["auth"]["refreshExpiresAt"], 1_795_255_250_000_i64);
         assert_eq!(next["auth"]["scope"], "openid", "无关字段要保留");
         assert_eq!(next["account"]["uid"], "new");
         assert!(next["account"].get("nickname").is_none());
+        assert_eq!(next["account"]["displayName"], "177****5326");
         assert_eq!(next["accounts"][0]["uid"], "new");
+        assert_eq!(next["accounts"][0]["displayName"], "177****5326");
         assert_eq!(next["allAccounts"][0]["uid"], "new");
         assert!(next["allAccounts"][0].get("phoneNumber").is_none());
+        assert_eq!(next["allAccounts"][0]["displayName"], "177****5326");
+    }
+
+    #[test]
+    fn switch_display_name_uses_profile_label_then_uid_fallback() {
+        let target = crate::account_store::Account {
+            uid: "90a5bf59-2875-4f3d-a5b4-67351b135341".into(),
+            file: "f.json".into(),
+            path: std::path::PathBuf::new(),
+            domain: String::new(),
+            expires_at: 1,
+            refresh_expires_at: 2,
+            doc: json!({ "account": { "uid": "90a5bf59-2875-4f3d-a5b4-67351b135341" } }),
+        };
+        let mut store = crate::profile::ProfileStore::default();
+        store.profiles.insert(
+            target.uid.clone(),
+            crate::profile::Profile {
+                uid: target.uid.clone(),
+                nickname: "昵称".into(),
+                phone: "177****5326".into(),
+                ..Default::default()
+            },
+        );
+        // 资料里有脱敏手机号时优先显示它（与 hub 的账号标签一致）
+        assert_eq!(pick_display_name(&target, Some(&store)), "177****5326");
+        // 资料还没抓到也不能留空：退回 uid 前 8 位，保证 schema 拿到的是 string
+        assert_eq!(pick_display_name(&target, None), "90a5bf59");
+        // 存档本身若已有明文显示名则优先保留
+        let mut with_doc = target.clone();
+        with_doc.doc["account"]["displayName"] = json!("存档名");
+        assert_eq!(pick_display_name(&with_doc, Some(&store)), "存档名");
     }
 
     #[test]
@@ -429,6 +507,8 @@ mod tests {
         assert_eq!(written["auth"]["accessToken"]["envelope"], "keep-a");
         assert_eq!(written["auth"]["refreshToken"]["envelope"], "keep-r");
         assert_eq!(written["account"]["uid"], "new");
+        // 5.13.2 harness 会校验 account.displayName 必须是 string|null。
+        assert_eq!(written["account"]["displayName"], "new");
         let _ = fs::remove_dir_all(&root);
     }
 

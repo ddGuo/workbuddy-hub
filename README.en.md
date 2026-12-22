@@ -439,6 +439,23 @@ not the client). Since 0.1.31 `spaces.user_id` is rewritten in the same transact
 ownership is kept in `ownership.json` and restored on rollback. On an already-unified database,
 upgrade to 0.1.31 and click “同步任务” once (or switch once) to bring the groups back.
 
+**After switching (0.1.35) the account is still signed in, but sending a message shows “服务出错了，请稍后重试 / 任务被中断” (code 10000).**
+WorkBuddy 5.13.2's agent harness passes `account.displayName ?? enterpriseUserName ?? nickname` to a schema that requires
+`string | null`. Older hub builds cleared the previous account's `nickname` / `phoneNumber`, while the saved target account
+only contains a uid — leaving `displayName` as `undefined`. Session warmup and the first `sendPrompt` then fail with
+`SchemaError: Expected string | null at ["account"]["displayName"]` (the UI only shows 10000).
+Since 0.1.35 the switch fills `displayName` on `account`, `accounts` and `allAccounts` with a string: the masked phone /
+nickname from `profiles.json` when available, otherwise the first 8 uid characters. **Switch once after upgrading** so the
+auth file is rewritten by the new logic; chat will work again.
+
+**After logging in several accounts with “登录其他账号”, switching back makes one expire shortly after; other accounts may follow.**
+On a successful “log in with another account”, WorkBuddy 5.13.2 sends the replaced session's refresh token to
+`/v2/plugin/auth/logout` (`revokePreviousSession: true`). The old access token remains valid for a while, so hub check-in /
+credits and the first minutes after switching still work, but the refresh token is revoked server-side; the next refresh
+reports `session_expired` and signs the client out. Hub's switch only copies stored credentials and cannot undo the server
+logout; the affected account has to sign in again. Keeping several long-lived switchable accounts requires avoiding this
+revoke flow.
+
 **The window is black with only a title bar.**
 Check the launch environment first: when started from a terminal that injects sandbox components,
 the WebView2 child gets a third-party DLL injected (on this machine `tsbx.dll`) and the renderer
