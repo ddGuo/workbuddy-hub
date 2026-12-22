@@ -244,3 +244,70 @@ export interface OAuthPollOut {
   account: OAuthAdded | null;
   error: string | null;
 }
+
+export interface TokenTotals {
+  input: number;
+  output: number;
+  cache_read: number;
+  cache_write: number;
+  total: number;
+  calls: number;
+}
+
+export interface TokenDay extends TokenTotals {
+  date: string;
+}
+
+export interface TokenModel extends TokenTotals {
+  model: string;
+}
+
+export interface TokenAccount extends TokenTotals {
+  uid: string;
+}
+
+export interface TokenStats {
+  totals: TokenTotals;
+  daily: TokenDay[];
+  models: TokenModel[];
+  accounts: TokenAccount[];
+  files: number;
+  parse_errors: number;
+}
+
+export interface CreditTotals {
+  credit: number;
+  requests: number;
+}
+
+export interface CreditDay extends CreditTotals {
+  date: string;
+}
+
+export interface CreditModel extends CreditTotals {
+  model: string;
+}
+
+export interface CreditAccount extends CreditTotals {
+  uid: string;
+}
+
+export interface CreditFailure {
+  uid: string;
+  error: string;
+}
+
+export interface CreditStats {
+  totals: CreditTotals;
+  daily: CreditDay[];
+  models: CreditModel[];
+  accounts: CreditAccount[];
+  failures: CreditFailure[];
+}
+
+export interface UsageStatsOut {
+  days: number;
+  generated_at: number;
+  token: TokenStats;
+  credit: CreditStats;
+}

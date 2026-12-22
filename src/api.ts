@@ -18,6 +18,7 @@ import type {
   Transcript,
   UnifyPlan,
   UnifyReport,
+  UsageStatsOut,
 } from './types';
 
 /** 在浏览器里跑 `vite dev` 时没有 Tauri IPC，退回示例数据以便调样式。 */
@@ -475,4 +476,9 @@ export async function oauthOpen(loginId: string): Promise<void> {
 export async function oauthCancel(loginId: string): Promise<void> {
   if (!isTauri) return;
   return invoke<void>('oauth_cancel', { loginId });
+}
+
+export async function usageStats(days: number, uid?: string | null): Promise<UsageStatsOut> {
+  if (!isTauri) throw new Error('浏览器预览不支持用量统计');
+  return invoke<UsageStatsOut>('usage_stats', { days, uid: uid || null });
 }

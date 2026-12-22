@@ -3,6 +3,7 @@ import { listen } from '@tauri-apps/api/event';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import TaskDetail from './TaskDetail';
+import UsagePanel from './UsagePanel';
 import {
   autostartGet,
   autostartSet,
@@ -247,6 +248,7 @@ export default function App() {
     return { uid: '4dba68a4-797f-4a97-a7e0-a23b261a3d48', short_uid: '4dba68a4' };
   });
   const [delBusy, setDelBusy] = useState(false);
+  const [usageOpen, setUsageOpen] = useState(false);
   const [oauthLogin, setOauthLogin] = useState<{
     loginId: string;
     url: string;
@@ -1272,6 +1274,15 @@ export default function App() {
             同步任务
           </button>
 
+          <button
+            className="btn"
+            onClick={() => setUsageOpen(true)}
+            disabled={!accounts.length}
+            title="查看积分消耗与 Token 用量统计"
+          >
+            用量统计
+          </button>
+
           <span className="actions-sep" />
 
           <button className="btn primary" onClick={() => void handleOpenClient()}>
@@ -2235,6 +2246,14 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {usageOpen && (
+        <UsagePanel
+          accounts={accounts}
+          labelOf={labelOf}
+          onClose={() => setUsageOpen(false)}
+        />
       )}
 
       {oauthLogin && (

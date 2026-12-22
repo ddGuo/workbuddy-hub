@@ -1549,6 +1549,119 @@ fn credits_refresh_blocking(
     Ok(store)
 }
 
+/// 用量统计：Token 来自本地 transcripts，积分来自官方用量接口。
+/// `uid` 为空统计全部账号；`days` 支持 1–90 天。
+#[tauri::command]
+async fn usage_stats(
+    days: Option<i64>,
+    uid: Option<String>,
+) -> Result<hub_core::usage_stats::UsageStatsOut, String> {
+    on_blocking(move || usage_stats_blocking(days.unwrap_or(7), uid)).await
+}
+
+fn usage_stats_blocking(
+    days: i64,
+    uid: Option<String>,
+) -> Result<hub_core::usage_stats::UsageStatsOut, String> {
+    use hub_core::usage_stats;
+
+    let days = days.clamp(1, 90);
+    let now = hub_core::now_secs();
+    let filter = uid
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let dir = client_compat::accounts_dir().map_err(|e| e.to_string())?;
+    let accounts = account_store::load(&dir).map_err(|e| e.to_string())?;
+    let selected: Vec<&account_store::Account> = accounts
+        .iter()
+        .filter(|a| filter.as_deref().map(|f| a.uid == f).unwrap_or(true))
+        .collect();
+    if selected.is_empty() {
+        return Err(if filter.is_some() {
+            "找不到选择的账号".to_string()
+        } else {
+            "账号库为空，先登录一个账号".to_string()
+        });
+    }
+
+    // sessionId -> 当前归属账号（与任务列表同源；已删除会话没有归属，留给未知）。
+    let mut owners: std::collections::HashMap<String, String> = Default::default();
+    if let Ok(db) = db_path() {
+        if let Ok(tasks) = task_index::load_tasks(&db) {
+            for t in tasks {
+                owners.insert(t.id, t.uid);
+            }
+        }
+    }
+    let projects = client_compat::data_root().map_err(|e| e.to_string())?.join("projects");
+    let mut token = usage_stats::scan_token_stats(&projects, &owners, days, now, filter.as_deref());
+    usage_stats::ensure_token_days(&mut token, days, now);
+
+    // 积分用量必须用各账号自己的 access token 查询；拿不到凭据/接口报错的账号
+    // 只记录为 failure，不影响其它账号的统计结果。
+    let key = account_client_key();
+    let (from, _until) = usage_stats::bounds_for_days(days, now);
+    let selected_owned: Vec<account_store::Account> = selected.iter().map(|a| (*a).clone()).collect();
+    // 各账号互相独立，最多 4 个并发查询；否则 10 个账号串行时 401 也会把页面拖到 20 秒。
+    let results: std::sync::Mutex<Vec<(String, Result<Vec<usage_stats::CreditUsageRow>, String>)>> =
+        std::sync::Mutex::new(Vec::new());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = 4usize.min(selected_owned.len()).max(1);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let next = &next;
+            let results = &results;
+            let selected_owned = &selected_owned;
+            let key = &key;
+            scope.spawn(move || loop {
+                let idx = next.fetch_add(1, Ordering::SeqCst);
+                if idx >= selected_owned.len() {
+                    break;
+                }
+                let a = &selected_owned[idx];
+                let outcome = (|| -> Result<Vec<usage_stats::CreditUsageRow>, String> {
+                    let access = a
+                        .access_token_any(key.as_ref())
+                        .map_err(|e| format!("读取登录令牌失败：{e}"))?;
+                    let domain = if a.domain.trim().is_empty() {
+                        "www.workbuddy.cn".to_string()
+                    } else {
+                        a.domain.trim().to_string()
+                    };
+                    usage_stats::fetch_credit_usage(&access, &domain, from, now, 100).map_err(|e| {
+                        let msg = e.to_string();
+                        if msg.contains("401") {
+                            "登录凭据已失效（HTTP 401），请重新登录该账号".to_string()
+                        } else if msg.contains("403") {
+                            "无权限查询积分用量（HTTP 403）".to_string()
+                        } else {
+                            msg.chars().take(200).collect()
+                        }
+                    })
+                })();
+                results
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((a.uid.clone(), outcome));
+            });
+        }
+    });
+    let mut credit_acc = usage_stats::CreditAccumulator::default();
+    for (uid, outcome) in results.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        match outcome {
+            Ok(rows) => credit_acc.add_account(&uid, &rows),
+            Err(e) => credit_acc.add_failure(&uid, &e),
+        }
+    }
+    let credit = credit_acc.finish(days, now);
+    Ok(hub_core::usage_stats::UsageStatsOut {
+        days,
+        generated_at: now,
+        token,
+        credit,
+    })
+}
+
 /// 今日签到概览（只读本地记录，不发请求）。
 #[tauri::command]
 fn checkin_overview() -> Result<checkin::CheckinStore, String> {
@@ -2515,6 +2628,7 @@ pub fn run() {
             checkin_overview,
             credits_overview,
             credits_refresh,
+            usage_stats,
             probe_model,
             export_credentials,
             import_credentials,
@@ -2581,5 +2695,30 @@ mod tests {
         ] {
             assert!(validate_oauth_url(bad).is_err(), "应拒绝：{bad}");
         }
+    }
+
+    #[test]
+    #[ignore = "live smoke test: reads local transcripts and calls official credit usage API"]
+    fn live_usage_stats_smoke() {
+        let out = usage_stats_blocking(7, None).expect("usage stats should run");
+        eprintln!(
+            "usage smoke: days={} token_calls={} token_total={} token_input={} token_output={} token_cache_read={} credit={} requests={} failures={} accounts={} models={}",
+            out.days,
+            out.token.totals.calls,
+            out.token.totals.total,
+            out.token.totals.input,
+            out.token.totals.output,
+            out.token.totals.cache_read,
+            out.credit.totals.credit,
+            out.credit.totals.requests,
+            out.credit.failures.len(),
+            out.credit.accounts.len(),
+            out.credit.models.len(),
+        );
+        for f in &out.credit.failures {
+            eprintln!("usage smoke failure uid={} error={}", &f.uid[..f.uid.len().min(8)], f.error);
+        }
+        assert!(out.token.files > 0 || !out.token.daily.is_empty());
+        assert_eq!(out.token.daily.len(), 7);
     }
 }

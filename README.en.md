@@ -39,6 +39,7 @@ Verified against 9 accounts: after unifying, the task list is complete and the c
 
 - **Zero-gap switching** — tasks survive the switch, conversations pick up where they left off
 - **Task overview** — cross-account list, status filters, search by title / path / account (`/` to focus), grouped by account or time (after unification, by original owner)
+- **Credit and usage statistics** — the top “用量统计” button shows 7 / 30 / 90-day daily token usage (input / output / cache read / cache write) and official credit consumption, filtered by account, with model and account rankings; tokens come from local session JSONL (whole-line duplicates deduped), credits from the official usage API
 - **Automatic account archive** — sign a new account into the client and hub saves it, no external tool needed
 - **No-logout new-account login** — “＋ 登录新账号（无需退出当前）” uses WorkBuddy's official OAuth state flow in the system browser and only adds the new account to hub's own library; it never touches the current login file and never calls `/v2/plugin/auth/logout`, so existing accounts' refresh tokens are not revoked
 - **Backup token keepalive** — once a day hub refreshes **non-current** accounts' tokens, re-encrypts them into the full account snapshot and updates the local vault; the current account is left to the official client, and switches wait for an in-flight refresh batch (no double refresh-token rotation)
@@ -63,7 +64,7 @@ credential file and database: it puts an account's credentials back and points t
 the current account. Headers, UA, device fingerprint and signatures are the client's native ones —
 the server sees a normal account login.
 
-**Direct official account APIs:** daily check-in, credits, account profile, the no-logout new-account
+**Direct official account APIs:** daily check-in, credits, credit usage detail (`/billing/meter/get-user-request-usage` for usage statistics), account profile, the no-logout new-account
 OAuth flow (request state, poll for the token/account snapshot, never call logout), daily token refresh
 for **non-current** backup accounts, and the explicit `probe-model` rate-limit probe. They use the
 account's own token against its own official host, never go through a third party, and do not forge the

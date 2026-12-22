@@ -27,6 +27,7 @@ pub mod task_index;
 pub mod task_unify;
 pub mod token_refresh;
 pub mod transcript;
+pub mod usage_stats;
 pub mod vault;
 pub mod update;
 

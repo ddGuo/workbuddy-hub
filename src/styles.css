@@ -2256,3 +2256,254 @@ input {
   line-height: 1.65;
   word-break: break-word;
 }
+
+/* ---------- 用量统计 ---------- */
+
+.usage-modal {
+  max-width: 860px;
+}
+
+.usage-body {
+  max-height: min(72vh, 720px);
+}
+
+.usage-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.usage-ranges {
+  display: inline-flex;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.usage-range-btn {
+  border: 0;
+  border-right: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 11.5px;
+  padding: 5px 10px;
+  cursor: pointer;
+}
+
+.usage-range-btn:last-child {
+  border-right: 0;
+}
+
+.usage-range-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.usage-range-btn.on {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.usage-range-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.usage-account {
+  width: auto;
+  min-width: 150px;
+  max-width: 240px;
+  margin-bottom: 0;
+  padding: 6px 8px;
+  font-size: 11.5px;
+}
+
+.usage-toolbar > .btn {
+  margin-left: auto;
+}
+
+.usage-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 22px 4px;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.usage-spinner {
+  width: 16px;
+  height: 16px;
+  border: 2px solid var(--accent);
+  border-top-color: transparent;
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+
+.usage-scope {
+  margin-bottom: 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.usage-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.usage-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+
+.usage-card.emphasis {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.usage-card span {
+  font-size: 10.5px;
+  color: var(--ink-3);
+}
+
+.usage-card strong {
+  font-family: var(--mono);
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.usage-card em {
+  font-style: normal;
+  font-size: 10.5px;
+  color: var(--ink-3);
+}
+
+.usage-warn {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--warn);
+  border-radius: 8px;
+  background: var(--warn-soft);
+  color: var(--ink-2);
+  font-size: 11px;
+}
+
+.usage-warn strong {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.usage-warn ul {
+  margin: 4px 0 0;
+  padding-left: 16px;
+}
+
+.usage-warn li {
+  word-break: break-word;
+}
+
+.usage-section {
+  margin-top: 12px;
+}
+
+.usage-section h3 {
+  margin: 0 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.usage-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+}
+
+.usage-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+
+.usage-table th {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--surface-2);
+  color: var(--ink-3);
+  font-weight: 500;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.usage-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--line-soft);
+  font-family: var(--mono);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.usage-table tr:last-child td {
+  border-bottom: 0;
+}
+
+.usage-table th:first-child,
+.usage-table td:first-child {
+  text-align: left;
+}
+
+.usage-credit {
+  color: var(--warn);
+}
+
+.usage-cols {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.usage-rank td.usage-model {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font);
+}
+
+.usage-empty {
+  margin: 0;
+  padding: 8px 2px;
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.usage-note {
+  margin: 12px 0 0;
+  color: var(--ink-3);
+  font-size: 10.5px;
+  line-height: 1.6;
+}
+
+@media (max-width: 700px) {
+  .usage-cols {
+    grid-template-columns: 1fr;
+  }
+  .usage-cards {
+    grid-template-columns: 1fr 1fr;
+  }
+}
